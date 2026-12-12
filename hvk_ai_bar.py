@@ -31,6 +31,54 @@ TEXT_COLOR = "#F3F3F3"
 ACCENT_COLOR = "#4FC3F7"
 HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
 
+FREQ_URL = "https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/uk/uk_full.txt"
+VESUM_URL = "https://raw.githubusercontent.com/brown-uk/dict_uk/master/data/dict/base.lst"
+
+UK_WORD_RE = re.compile(r"^[а-яіїєґ][а-яіїєґ'-]{1,34}$")
+BAD_CHARS_RE = re.compile(r"[ыэъёЫЭЪЁ0-9]")
+
+STARTER_PHRASES = [
+    "привіт як справи",
+    "привіт як ти",
+    "привіт що робиш",
+    "привіт друже як справи",
+    "привіт підкажи будь ласка",
+    "доброго ранку як спалося",
+    "доброго ранку гарного дня",
+    "добрий день підкажіть будь ласка",
+    "добрий вечір як пройшов день",
+    "дякую велике за допомогу",
+    "дякую за швидку відповідь",
+    "дякую все добре",
+    "будь ласка звертайся якщо що",
+    "як справи що нового",
+    "все добре а у тебе",
+    "все нормально працюю потроху",
+    "що робиш сьогодні ввечері",
+    "які плани на сьогодні",
+    "коли будеш вдома",
+    "де ти зараз знаходишся",
+    "я зараз зайнятий передзвоню пізніше",
+    "вибач зараз не можу говорити",
+    "напиши мені коли звільнишся",
+    "домовилися тоді до зустрічі",
+    "добре я тебе зрозумів",
+    "згоден з тобою повністю",
+    "немає проблем зараз зроблю",
+    "секунду зараз подивлюся",
+    "хвилину зараз перевірю інформацію",
+    "на жаль зараз не вийде",
+    "можливо трохи пізніше",
+    "підкажи будь ласка скільки коштує",
+    "скинь будь ласка посилання",
+    "надішли мені номер телефону",
+    "я вже на місці",
+    "буду через десять хвилин",
+    "трохи запізнюся вибач",
+    "на добраніч солодких снів",
+    "до завтра гарного вечора",
+]
+
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
@@ -144,6 +192,115 @@ def paste_text_instantly(text_to_paste, backspace_count=0):
     ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
 
 
+def download_and_build_best_dict(target_dir, progress_cb=None):
+    os.makedirs(target_dir, exist_ok=True)
+    db_path = os.path.join(target_dir, "hvk_context_memory.db")
+    custom_dic_path = os.path.join(target_dir, "best_uk_custom.dic")
+
+    vesum_valid = set()
+    if progress_cb:
+        progress_cb("Завантаження еталонного словника ВЕСУМ...")
+    try:
+        resp_v = requests.get(VESUM_URL, timeout=25)
+        if resp_v.status_code == 200:
+            for line in resp_v.text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                token = line.split()[0].lower()
+                if not BAD_CHARS_RE.search(token) and UK_WORD_RE.match(token):
+                    vesum_valid.add(token)
+    except Exception:
+        pass
+
+    word_scores = {}
+    if progress_cb:
+        progress_cb("Завантаження частотного словника живого мовлення...")
+    resp_f = requests.get(FREQ_URL, timeout=25)
+    resp_f.raise_for_status()
+    for line in resp_f.text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        word = parts[0].lower().replace("’", "'")
+        if BAD_CHARS_RE.search(word) or not UK_WORD_RE.match(word):
+            continue
+        try:
+            raw_count = int(parts[1])
+        except ValueError:
+            continue
+
+        if raw_count < 3:
+            continue
+
+        is_verified = (not vesum_valid) or (word in vesum_valid) or (raw_count >= 25)
+        if not is_verified:
+            continue
+
+        weight = min(5000, max(5, int(raw_count ** 0.55) * 3))
+        if word in vesum_valid:
+            weight += 15
+        word_scores[word] = max(word_scores.get(word, 0), weight)
+        if len(word_scores) >= 45000:
+            break
+
+    for w in vesum_valid:
+        if w not in word_scores and len(word_scores) < 60000:
+            word_scores[w] = 4
+
+    if progress_cb:
+        progress_cb("Формування бази контексту та біграм...")
+
+    conn = sqlite3.connect(db_path)
+    c = conn.cursor()
+    c.execute("CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER)")
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS word_pairs "
+        "(prev_word TEXT, next_word TEXT, freq INTEGER, PRIMARY KEY (prev_word, next_word))"
+    )
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS word_trigrams "
+        "(w1 TEXT, w2 TEXT, w3 TEXT, freq INTEGER, PRIMARY KEY (w1, w2, w3))"
+    )
+
+    c.executemany(
+        "INSERT INTO user_words (word, freq) VALUES (?, ?) "
+        "ON CONFLICT(word) DO UPDATE SET freq = MAX(freq, ?)",
+        [(w, f, f) for w, f in word_scores.items()],
+    )
+
+    for phrase in STARTER_PHRASES:
+        tokens = re.findall(r"[а-яіїєґ'-]{2,35}", phrase.lower())
+        for i, w in enumerate(tokens):
+            c.execute(
+                "INSERT INTO user_words (word, freq) VALUES (?, 300) "
+                "ON CONFLICT(word) DO UPDATE SET freq = freq + 100",
+                (w,),
+            )
+            if i >= 1 and tokens[i - 1] != w:
+                c.execute(
+                    "INSERT INTO word_pairs (prev_word, next_word, freq) VALUES (?, ?, 8) "
+                    "ON CONFLICT(prev_word, next_word) DO UPDATE SET freq = freq + 8",
+                    (tokens[i - 1], w),
+                )
+            if i >= 2 and not (tokens[i - 2] == tokens[i - 1] == w):
+                c.execute(
+                    "INSERT INTO word_trigrams (w1, w2, w3, freq) VALUES (?, ?, ?, 8) "
+                    "ON CONFLICT(w1, w2, w3) DO UPDATE SET freq = freq + 8",
+                    (tokens[i - 2], tokens[i - 1], w),
+                )
+
+    conn.commit()
+    conn.close()
+
+    sorted_words = sorted(word_scores.items(), key=lambda x: (-x[1], x[0]))
+    with open(custom_dic_path, "w", encoding="utf-8") as f:
+        for w, _ in sorted_words:
+            f.write(w + "\n")
+
+    return custom_dic_path, len(word_scores)
+
+
 def load_config():
     cfg = configparser.ConfigParser()
     if os.path.exists(CONFIG_PATH):
@@ -180,14 +337,14 @@ def show_setup_dialog(current_settings, force_open=False):
 
     dialog = tk.Tk()
     dialog.title("Налаштування HVK AI Bar")
-    dialog.geometry("540x330")
+    dialog.geometry("560x390")
     dialog.resizable(False, False)
     dialog.configure(bg=BG_COLOR)
     dialog.attributes("-topmost", True)
 
     dialog.update_idletasks()
-    x = (dialog.winfo_screenwidth() // 2) - 270
-    y = (dialog.winfo_screenheight() // 2) - 165
+    x = (dialog.winfo_screenwidth() // 2) - 280
+    y = (dialog.winfo_screenheight() // 2) - 195
     dialog.geometry(f"+{x}+{y}")
 
     result = {}
@@ -334,6 +491,60 @@ def show_setup_dialog(current_settings, force_open=False):
         cursor="hand2",
     ).pack(side="right", ipady=3)
 
+    status_var = tk.StringVar(value="")
+    status_label = tk.Label(
+        dialog,
+        textvariable=status_var,
+        bg=BG_COLOR,
+        fg=ACCENT_COLOR,
+        font=("Segoe UI", 9),
+    )
+    status_label.pack(anchor="w", padx=20, pady=(10, 0))
+
+    def on_download_best():
+        cur_ua = ua_var.get().strip()
+        target_dir = os.path.dirname(cur_ua) if cur_ua and os.path.exists(os.path.dirname(cur_ua)) else BASE_DIR
+        dl_btn.config(state="disabled")
+        save_btn.config(state="disabled")
+
+        def worker():
+            try:
+                dic_path, count = download_and_build_best_dict(
+                    target_dir,
+                    progress_cb=lambda msg: dialog.after(0, lambda m=msg: status_var.set(m)),
+                )
+                def on_done():
+                    ua_var.set(dic_path)
+                    status_var.set(f"Готово! Завантажено {count} слів та фраз.")
+                    dl_btn.config(state="normal")
+                    save_btn.config(state="normal")
+                dialog.after(0, on_done)
+            except Exception as err:
+                def on_err():
+                    status_var.set(f"Помилка завантаження: {err}")
+                    dl_btn.config(state="normal")
+                    save_btn.config(state="normal")
+                dialog.after(0, on_err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    btn_row = tk.Frame(dialog, bg=BG_COLOR)
+    btn_row.pack(fill="x", padx=20, pady=(16, 10))
+
+    dl_btn = tk.Button(
+        btn_row,
+        text="Завантажити найкращий UA словник + базу",
+        command=on_download_best,
+        bg=BTN_BG,
+        fg=ACCENT_COLOR,
+        activebackground=BTN_HOVER,
+        activeforeground="#FFFFFF",
+        relief="flat",
+        font=("Segoe UI", 9, "bold"),
+        cursor="hand2",
+    )
+    dl_btn.pack(side="left", ipadx=10, ipady=6)
+
     def on_save_and_start():
         entered_api = api_var.get().strip()
         entered_ua = ua_var.get().strip()
@@ -352,9 +563,9 @@ def show_setup_dialog(current_settings, force_open=False):
         result.update(new_cfg)
         dialog.destroy()
 
-    tk.Button(
-        dialog,
-        text="Зберегти та запустити панель",
+    save_btn = tk.Button(
+        btn_row,
+        text="Зберегти та запустити",
         command=on_save_and_start,
         bg="#007ACC",
         fg="#FFFFFF",
@@ -363,7 +574,8 @@ def show_setup_dialog(current_settings, force_open=False):
         relief="flat",
         font=("Segoe UI", 10, "bold"),
         cursor="hand2",
-    ).pack(pady=(22, 10), ipadx=20, ipady=6)
+    )
+    save_btn.pack(side="right", ipadx=14, ipady=5)
 
     dialog.mainloop()
 
@@ -952,98 +1164,4 @@ class HVKOverlayBar:
         hkl = user32.GetKeyboardLayout(thread_id)
         scan_code = user32.MapVirtualKeyExW(vk, 0, hkl)
         key_state = (ctypes.c_ubyte * 256)()
-        if user32.GetKeyState(0x10) & 0x8000:
-            key_state[0x10] = 0x80
-        if user32.GetKeyState(0x14) & 0x0001:
-            key_state[0x14] = 0x01
-        buf = ctypes.create_unicode_buffer(8)
-        res = user32.ToUnicodeEx(vk, scan_code, key_state, buf, len(buf), 0, hkl)
-        if res == 1:
-            return buf.value[0]
-        return ""
-
-    def _commit_word(self, finished_word, trigger_next=True):
-        with self.state_lock:
-            self.current_prefix = ""
-            if finished_word:
-                p1 = self.context_words[-1] if len(self.context_words) >= 1 else None
-                p2 = self.context_words[-2] if len(self.context_words) >= 2 else None
-                self.predictor.learn_sequence(finished_word, prev_word=p1, prev_prev_word=p2)
-                self.context_words.append(finished_word)
-                if len(self.context_words) > 15:
-                    self.context_words.pop(0)
-            self.ai_request_id += 1
-            req_id = self.ai_request_id
-            recent_snapshot = list(self.context_words)
-
-        if trigger_next and recent_snapshot:
-            lang = self.predictor._detect_word_lang(recent_snapshot[-1])
-            self._trigger_next_word_prediction(recent_snapshot, req_id, lang)
-        elif not recent_snapshot:
-            self.root.after(0, lambda: self.update_buttons([], is_ai=False))
-
-    def on_key_press(self, key):
-        if self.is_injecting:
-            return
-
-        if key == keyboard.Key.backspace:
-            with self.state_lock:
-                if self.current_prefix:
-                    self.current_prefix = self.current_prefix[:-1]
-                    prefix_snapshot = self.current_prefix
-                else:
-                    prefix_snapshot = ""
-                ctx_snapshot = list(self.context_words)
-
-            if prefix_snapshot:
-                matches = self.predictor.get_prefix_matches(
-                    prefix_snapshot, context_words=ctx_snapshot, limit=self.num_suggestions
-                )
-                self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
-            else:
-                self.root.after(0, lambda: self.update_buttons([], is_ai=False))
-            return
-
-        if key in (keyboard.Key.space, keyboard.Key.enter):
-            with self.state_lock:
-                finished_word = self.current_prefix.strip()
-            self._commit_word(finished_word, trigger_next=True)
-            return
-
-        ch = self._extract_char_from_key(key)
-        if not ch:
-            return
-
-        if ch in (",", ".", "!", "?", ";", ":"):
-            with self.state_lock:
-                finished_word = self.current_prefix.strip()
-            self._commit_word(finished_word, trigger_next=False)
-            return
-
-        if re.match(r"[а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", ch):
-            with self.state_lock:
-                self.current_prefix += ch
-                prefix_snapshot = self.current_prefix
-                ctx_snapshot = list(self.context_words)
-                self.ai_request_id += 1
-            matches = self.predictor.get_prefix_matches(
-                prefix_snapshot, context_words=ctx_snapshot, limit=self.num_suggestions
-            )
-            self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
-
-    def run(self):
-        self.listener = keyboard.Listener(on_press=self.on_key_press)
-        self.listener.daemon = True
-        self.listener.start()
-        self.root.mainloop()
-
-
-if __name__ == "__main__":
-    settings = load_config()
-    settings = show_setup_dialog(settings, force_open=False)
-    predictor = SwiftPredictor(
-        settings.get("ua_dict_path", ""),
-        settings.get("en_dict_path", ""),
-    )
-    app = HVKOverlayBar(settings, predictor)
-    app.run()
+        if user32.Get
