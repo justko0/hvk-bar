@@ -40,49 +40,49 @@ VESUM_URL = (
     "dict_uk/master/data/dict/base.lst"
 )
 
-UK_WORD_RE = re.compile(r"^[╨░-╤П╤Ц╤Ч╤Ф╥С][╨░-╤П╤Ц╤Ч╤Ф╥С'-]{1,34}$")
-BAD_CHARS_RE = re.compile(r"[╤Л╤Н╤К╤С╨л╨н╨к╨Б0-9]")
+UK_WORD_RE = re.compile(r"^[а-я?їє?][а-я?їє?'-]{1,34}$")
+BAD_CHARS_RE = re.compile(r"[ыэъёЫЭЪЁ0-9]")
 
 STARTER_PHRASES = [
-    "╨┐╤А╨╕╨▓╤Ц╤В ╤П╨║ ╤Б╨┐╤А╨░╨▓╨╕",
-    "╨┐╤А╨╕╨▓╤Ц╤В ╤П╨║ ╤В╨╕",
-    "╨┐╤А╨╕╨▓╤Ц╤В ╤Й╨╛ ╤А╨╛╨▒╨╕╤И",
-    "╨┐╤А╨╕╨▓╤Ц╤В ╨┤╤А╤Г╨╢╨╡ ╤П╨║ ╤Б╨┐╤А╨░╨▓╨╕",
-    "╨┐╤А╨╕╨▓╤Ц╤В ╨┐╤Ц╨┤╨║╨░╨╢╨╕ ╨▒╤Г╨┤╤М ╨╗╨░╤Б╨║╨░",
-    "╨┤╨╛╨▒╤А╨╛╨│╨╛ ╤А╨░╨╜╨║╤Г ╤П╨║ ╤Б╨┐╨░╨╗╨╛╤Б╤П",
-    "╨┤╨╛╨▒╤А╨╛╨│╨╛ ╤А╨░╨╜╨║╤Г ╨│╨░╤А╨╜╨╛╨│╨╛ ╨┤╨╜╤П",
-    "╨┤╨╛╨▒╤А╨╕╨╣ ╨┤╨╡╨╜╤М ╨┐╤Ц╨┤╨║╨░╨╢╤Ц╤В╤М ╨▒╤Г╨┤╤М ╨╗╨░╤Б╨║╨░",
-    "╨┤╨╛╨▒╤А╨╕╨╣ ╨▓╨╡╤З╤Ц╤А ╤П╨║ ╨┐╤А╨╛╨╣╤И╨╛╨▓ ╨┤╨╡╨╜╤М",
-    "╨┤╤П╨║╤Г╤О ╨▓╨╡╨╗╨╕╨║╨╡ ╨╖╨░ ╨┤╨╛╨┐╨╛╨╝╨╛╨│╤Г",
-    "╨┤╤П╨║╤Г╤О ╨╖╨░ ╤И╨▓╨╕╨┤╨║╤Г ╨▓╤Ц╨┤╨┐╨╛╨▓╤Ц╨┤╤М",
-    "╨┤╤П╨║╤Г╤О ╨▓╤Б╨╡ ╨┤╨╛╨▒╤А╨╡",
-    "╨▒╤Г╨┤╤М ╨╗╨░╤Б╨║╨░ ╨╖╨▓╨╡╤А╤В╨░╨╣╤Б╤П ╤П╨║╤Й╨╛ ╤Й╨╛",
-    "╤П╨║ ╤Б╨┐╤А╨░╨▓╨╕ ╤Й╨╛ ╨╜╨╛╨▓╨╛╨│╨╛",
-    "╨▓╤Б╨╡ ╨┤╨╛╨▒╤А╨╡ ╨░ ╤Г ╤В╨╡╨▒╨╡",
-    "╨▓╤Б╨╡ ╨╜╨╛╤А╨╝╨░╨╗╤М╨╜╨╛ ╨┐╤А╨░╤Ж╤О╤О ╨┐╨╛╤В╤А╨╛╤Е╤Г",
-    "╤Й╨╛ ╤А╨╛╨▒╨╕╤И ╤Б╤М╨╛╨│╨╛╨┤╨╜╤Ц ╨▓╨▓╨╡╤З╨╡╤А╤Ц",
-    "╤П╨║╤Ц ╨┐╨╗╨░╨╜╨╕ ╨╜╨░ ╤Б╤М╨╛╨│╨╛╨┤╨╜╤Ц",
-    "╨║╨╛╨╗╨╕ ╨▒╤Г╨┤╨╡╤И ╨▓╨┤╨╛╨╝╨░",
-    "╨┤╨╡ ╤В╨╕ ╨╖╨░╤А╨░╨╖ ╨╖╨╜╨░╤Е╨╛╨┤╨╕╤И╤Б╤П",
-    "╤П ╨╖╨░╤А╨░╨╖ ╨╖╨░╨╣╨╜╤П╤В╨╕╨╣ ╨┐╨╡╤А╨╡╨┤╨╖╨▓╨╛╨╜╤О ╨┐╤Ц╨╖╨╜╤Ц╤И╨╡",
-    "╨▓╨╕╨▒╨░╤З ╨╖╨░╤А╨░╨╖ ╨╜╨╡ ╨╝╨╛╨╢╤Г ╨│╨╛╨▓╨╛╤А╨╕╤В╨╕",
-    "╨╜╨░╨┐╨╕╤И╨╕ ╨╝╨╡╨╜╤Ц ╨║╨╛╨╗╨╕ ╨╖╨▓╤Ц╨╗╤М╨╜╨╕╤И╤Б╤П",
-    "╨┤╨╛╨╝╨╛╨▓╨╕╨╗╨╕╤Б╤П ╤В╨╛╨┤╤Ц ╨┤╨╛ ╨╖╤Г╤Б╤В╤А╤Ц╤З╤Ц",
-    "╨┤╨╛╨▒╤А╨╡ ╤П ╤В╨╡╨▒╨╡ ╨╖╤А╨╛╨╖╤Г╨╝╤Ц╨▓",
-    "╨╖╨│╨╛╨┤╨╡╨╜ ╨╖ ╤В╨╛╨▒╨╛╤О ╨┐╨╛╨▓╨╜╤Ц╤Б╤В╤О",
-    "╨╜╨╡╨╝╨░╤Ф ╨┐╤А╨╛╨▒╨╗╨╡╨╝ ╨╖╨░╤А╨░╨╖ ╨╖╤А╨╛╨▒╨╗╤О",
-    "╤Б╨╡╨║╤Г╨╜╨┤╤Г ╨╖╨░╤А╨░╨╖ ╨┐╨╛╨┤╨╕╨▓╨╗╤О╤Б╤П",
-    "╤Е╨▓╨╕╨╗╨╕╨╜╤Г ╨╖╨░╤А╨░╨╖ ╨┐╨╡╤А╨╡╨▓╤Ц╤А╤О ╤Ц╨╜╤Д╨╛╤А╨╝╨░╤Ж╤Ц╤О",
-    "╨╜╨░ ╨╢╨░╨╗╤М ╨╖╨░╤А╨░╨╖ ╨╜╨╡ ╨▓╨╕╨╣╨┤╨╡",
-    "╨╝╨╛╨╢╨╗╨╕╨▓╨╛ ╤В╤А╨╛╤Е╨╕ ╨┐╤Ц╨╖╨╜╤Ц╤И╨╡",
-    "╨┐╤Ц╨┤╨║╨░╨╢╨╕ ╨▒╤Г╨┤╤М ╨╗╨░╤Б╨║╨░ ╤Б╨║╤Ц╨╗╤М╨║╨╕ ╨║╨╛╤И╤В╤Г╤Ф",
-    "╤Б╨║╨╕╨╜╤М ╨▒╤Г╨┤╤М ╨╗╨░╤Б╨║╨░ ╨┐╨╛╤Б╨╕╨╗╨░╨╜╨╜╤П",
-    "╨╜╨░╨┤╤Ц╤И╨╗╨╕ ╨╝╨╡╨╜╤Ц ╨╜╨╛╨╝╨╡╤А ╤В╨╡╨╗╨╡╤Д╨╛╨╜╤Г",
-    "╤П ╨▓╨╢╨╡ ╨╜╨░ ╨╝╤Ц╤Б╤Ж╤Ц",
-    "╨▒╤Г╨┤╤Г ╤З╨╡╤А╨╡╨╖ ╨┤╨╡╤Б╤П╤В╤М ╤Е╨▓╨╕╨╗╨╕╨╜",
-    "╤В╤А╨╛╤Е╨╕ ╨╖╨░╨┐╤Ц╨╖╨╜╤О╤Б╤П ╨▓╨╕╨▒╨░╤З",
-    "╨╜╨░ ╨┤╨╛╨▒╤А╨░╨╜╤Ц╤З ╤Б╨╛╨╗╨╛╨┤╨║╨╕╤Е ╤Б╨╜╤Ц╨▓",
-    "╨┤╨╛ ╨╖╨░╨▓╤В╤А╨░ ╨│╨░╤А╨╜╨╛╨│╨╛ ╨▓╨╡╤З╨╛╤А╨░",
+    "прив?т як справи",
+    "прив?т як ти",
+    "прив?т що робиш",
+    "прив?т друже як справи",
+    "прив?т п?дкажи будь ласка",
+    "доброго ранку як спалося",
+    "доброго ранку гарного дня",
+    "добрий день п?дкаж?ть будь ласка",
+    "добрий веч?р як пройшов день",
+    "дякую велике за допомогу",
+    "дякую за швидку в?дпов?дь",
+    "дякую все добре",
+    "будь ласка звертайся якщо що",
+    "як справи що нового",
+    "все добре а у тебе",
+    "все нормально працюю потроху",
+    "що робиш сьогодн? ввечер?",
+    "як? плани на сьогодн?",
+    "коли будеш вдома",
+    "де ти зараз знаходишся",
+    "я зараз зайнятий передзвоню п?зн?ше",
+    "вибач зараз не можу говорити",
+    "напиши мен? коли зв?льнишся",
+    "домовилися тод? до зустр?ч?",
+    "добре я тебе зрозум?в",
+    "згоден з тобою повн?стю",
+    "немає проблем зараз зроблю",
+    "секунду зараз подивлюся",
+    "хвилину зараз перев?рю ?нформац?ю",
+    "на жаль зараз не вийде",
+    "можливо трохи п?зн?ше",
+    "п?дкажи будь ласка ск?льки коштує",
+    "скинь будь ласка посилання",
+    "над?шли мен? номер телефону",
+    "я вже на м?сц?",
+    "буду через десять хвилин",
+    "трохи зап?знюся вибач",
+    "на добран?ч солодких сн?в",
+    "до завтра гарного вечора",
 ]
 
 INPUT_KEYBOARD = 1
@@ -209,7 +209,7 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
 
     vesum_valid = set()
     if progress_cb:
-        progress_cb("╨Ч╨░╨▓╨░╨╜╤В╨░╨╢╨╡╨╜╨╜╤П ╤Б╨╗╨╛╨▓╨╜╨╕╨║╨░ ╨Т╨Х╨б╨г╨Ь...")
+        progress_cb("Завантаження словника ВЕСУМ...")
     try:
         resp_v = requests.get(VESUM_URL, timeout=25)
         if resp_v.status_code == 200:
@@ -225,14 +225,14 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
 
     word_scores = {}
     if progress_cb:
-        progress_cb("╨Ч╨░╨▓╨░╨╜╤В╨░╨╢╨╡╨╜╨╜╤П ╤З╨░╤Б╤В╨╛╤В╨╜╨╛╨│╨╛ ╤Б╨╗╨╛╨▓╨╜╨╕╨║╨░...")
+        progress_cb("Завантаження частотного словника...")
     resp_f = requests.get(FREQ_URL, timeout=25)
     resp_f.raise_for_status()
     for line in resp_f.text.splitlines():
         parts = line.strip().split()
         if len(parts) < 2:
             continue
-        word = parts[0].lower().replace("тАЩ", "'")
+        word = parts[0].lower().replace("'", "'")
         if BAD_CHARS_RE.search(word) or not UK_WORD_RE.match(word):
             continue
         try:
@@ -263,7 +263,7 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
             word_scores[w] = 4
 
     if progress_cb:
-        progress_cb("╨д╨╛╤А╨╝╤Г╨▓╨░╨╜╨╜╤П ╨▒╨░╨╖╨╕ ╨║╨╛╨╜╤В╨╡╨║╤Б╤В╤Г...")
+        progress_cb("Формування бази контексту...")
 
     conn = sqlite3.connect(db_path)
     c = conn.cursor()
@@ -289,7 +289,7 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
     )
 
     for phrase in STARTER_PHRASES:
-        tokens = re.findall(r"[╨░-╤П╤Ц╤Ч╤Ф╥С'-]{2,35}", phrase.lower())
+        tokens = re.findall(r"[а-я?їє?'-]{2,35}", phrase.lower())
         for i, w in enumerate(tokens):
             c.execute(
                 "INSERT INTO user_words (word, freq) VALUES (?, 300) "
@@ -362,7 +362,7 @@ def show_setup_dialog(current_settings, force_open=False):
         return current_settings
 
     dialog = tk.Tk()
-    dialog.title("╨Э╨░╨╗╨░╤И╤В╤Г╨▓╨░╨╜╨╜╤П HVK AI Bar")
+    dialog.title("Налаштування HVK AI Bar")
     dialog.geometry("560x390")
     dialog.resizable(False, False)
     dialog.configure(bg=BG_COLOR)
@@ -384,7 +384,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     tk.Label(
         dialog,
-        text="1. Google Gemini API ╨║╨╗╤О╤З:",
+        text="1. Google Gemini API ключ:",
         bg=BG_COLOR,
         fg=TEXT_COLOR,
         font=("Segoe UI", 10, "bold"),
@@ -412,7 +412,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     tk.Button(
         api_frame,
-        text="╨Т╤Б╤В╨░╨▓╨╕╤В╨╕",
+        text="Вставити",
         command=paste_api,
         bg=BTN_BG,
         fg=ACCENT_COLOR,
@@ -426,7 +426,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     tk.Label(
         dialog,
-        text="2. ╨г╨║╤А╨░╤Ч╨╜╤Б╤М╨║╨╕╨╣ ╤Б╨╗╨╛╨▓╨╜╨╕╨║ (ua.dic):",
+        text="2. Український словник (ua.dic):",
         bg=BG_COLOR,
         fg=TEXT_COLOR,
         font=("Segoe UI", 10, "bold"),
@@ -448,8 +448,8 @@ def show_setup_dialog(current_settings, force_open=False):
 
     def browse_ua():
         file_path = filedialog.askopenfilename(
-            title="╨Ю╨▒╨╡╤А╤Ц╤В╤М ╤Г╨║╤А╨░╤Ч╨╜╤Б╤М╨║╨╕╨╣ ╤Б╨╗╨╛╨▓╨╜╨╕╨║",
-            filetypes=[("╨б╨╗╨╛╨▓╨╜╨╕╨║╨╕ HVK", "*.dic;*.txt"), ("╨г╤Б╤Ц ╤Д╨░╨╣╨╗╨╕", "*.*")],
+            title="Обер?ть український словник",
+            filetypes=[("Словники HVK", "*.dic;*.txt"), ("Ус? файли", "*.*")],
         )
         if file_path:
             norm_path = os.path.normpath(file_path)
@@ -463,7 +463,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     tk.Button(
         ua_frame,
-        text="╨Ю╨▒╤А╨░╤В╨╕ ╤Д╨░╨╣╨╗...",
+        text="Обрати файл...",
         command=browse_ua,
         bg=BTN_BG,
         fg=ACCENT_COLOR,
@@ -477,7 +477,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     tk.Label(
         dialog,
-        text="3. ╨Р╨╜╨│╨╗╤Ц╨╣╤Б╤М╨║╨╕╨╣ ╤Б╨╗╨╛╨▓╨╜╨╕╨║ (en.dic):",
+        text="3. Англ?йський словник (en.dic):",
         bg=BG_COLOR,
         fg=TEXT_COLOR,
         font=("Segoe UI", 10, "bold"),
@@ -499,15 +499,15 @@ def show_setup_dialog(current_settings, force_open=False):
 
     def browse_en():
         file_path = filedialog.askopenfilename(
-            title="╨Ю╨▒╨╡╤А╤Ц╤В╤М ╨░╨╜╨│╨╗╤Ц╨╣╤Б╤М╨║╨╕╨╣ ╤Б╨╗╨╛╨▓╨╜╨╕╨║",
-            filetypes=[("╨б╨╗╨╛╨▓╨╜╨╕╨║╨╕ HVK", "*.dic;*.txt"), ("╨г╤Б╤Ц ╤Д╨░╨╣╨╗╨╕", "*.*")],
+            title="Обер?ть англ?йський словник",
+            filetypes=[("Словники HVK", "*.dic;*.txt"), ("Ус? файли", "*.*")],
         )
         if file_path:
             en_var.set(os.path.normpath(file_path))
 
     tk.Button(
         en_frame,
-        text="╨Ю╨▒╤А╨░╤В╨╕ ╤Д╨░╨╣╨╗...",
+        text="Обрати файл...",
         command=browse_en,
         bg=BTN_BG,
         fg=ACCENT_COLOR,
@@ -549,14 +549,14 @@ def show_setup_dialog(current_settings, force_open=False):
 
                 def on_done():
                     ua_var.set(dic_path)
-                    status_var.set(f"╨У╨╛╤В╨╛╨▓╨╛! ╨Ч╨░╨▓╨░╨╜╤В╨░╨╢╨╡╨╜╨╛ {count} ╤Б╨╗╤Ц╨▓.")
+                    status_var.set(f"Готово! Завантажено {count} сл?в.")
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
                 dialog.after(0, on_done)
             except Exception as err:
                 def on_err():
-                    status_var.set(f"╨Я╨╛╨╝╨╕╨╗╨║╨░: {err}")
+                    status_var.set(f"Помилка: {err}")
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
@@ -569,7 +569,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     dl_btn = tk.Button(
         btn_row,
-        text="╨Ч╨░╨▓╨░╨╜╤В╨░╨╢╨╕╤В╨╕ ╨╜╨░╨╣╨║╤А╨░╤Й╨╕╨╣ UA ╤Б╨╗╨╛╨▓╨╜╨╕╨║ + ╨▒╨░╨╖╤Г",
+        text="Завантажити найкращий UA словник + базу",
         command=on_download_best,
         bg=BTN_BG,
         fg=ACCENT_COLOR,
@@ -588,8 +588,8 @@ def show_setup_dialog(current_settings, force_open=False):
 
         if not entered_ua and not entered_en:
             messagebox.showwarning(
-                "╨г╨▓╨░╨│╨░",
-                "╨Ю╨▒╨╡╤А╤Ц╤В╤М ╤Е╨╛╤З╨░ ╨▒ ╨╛╨┤╨╕╨╜ ╤Б╨╗╨╛╨▓╨╜╨╕╨║!",
+                "Увага",
+                "Обер?ть хоча б один словник!",
                 parent=dialog,
             )
             return
@@ -605,7 +605,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     save_btn = tk.Button(
         btn_row,
-        text="╨Ч╨▒╨╡╤А╨╡╨│╤В╨╕ ╤В╨░ ╨╖╨░╨┐╤Г╤Б╤В╨╕╤В╨╕",
+        text="Зберегти та запустити",
         command=on_save_and_start,
         bg="#007ACC",
         fg="#FFFFFF",
@@ -644,11 +644,11 @@ class SwiftPredictor:
 
     @staticmethod
     def _detect_word_lang(word):
-        return "uk" if re.search(r"[╨░-╤П╨Р-╨п╤Ц╨Ж╤Ч╨З╤Ф╨Д╥С╥Р]", word) else "en"
+        return "uk" if re.search(r"[а-яА-Я??їЇєЄ??]", word) else "en"
 
     @staticmethod
     def _clean_token(word):
-        return re.sub(r"[^╨░-╤П╨Р-╨п╤Ц╨Ж╤Ч╨З╤Ф╨Д╥С╥Рa-zA-Z'-]", "", word).lower()
+        return re.sub(r"[^а-яА-Я??їЇєЄ??a-zA-Z'-]", "", word).lower()
 
     def _add_word_to_memory(self, word, freq):
         lang = self._detect_word_lang(word)
@@ -689,27 +689,4 @@ class SwiftPredictor:
 
         custom_dic = os.path.join(storage_dir, "custom.dic")
         if os.path.isfile(custom_dic):
-            self._read_dic_file(custom_dic, forced_lang=None, base_boost=50)
-
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS user_words "
-            "(word TEXT PRIMARY KEY, freq INTEGER)"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS word_pairs "
-            "(prev_word TEXT, next_word TEXT, freq INTEGER, "
-            "PRIMARY KEY (prev_word, next_word))"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS word_trigrams "
-            "(w1 TEXT, w2 TEXT, w3 TEXT, freq INTEGER, "
-            "PRIMARY KEY (w1, w2, w3))"
-        )
-        c.execute("SELECT word, freq FROM user_words")
-        for w, f in c.fetchall():
-            if w and len(w) >= 2:
-                self._add_word_to_memory(w, f)
-
-        c.execute("SELECT prev_word,
+            self._read_dic_file(
