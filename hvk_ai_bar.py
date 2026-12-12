@@ -31,7 +31,6 @@ HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
 
 
 def get_active_language():
-    """Визначає поточну мовну розкладку активного вікна Windows ('uk' або 'en')."""
     try:
         user32 = ctypes.windll.user32
         hwnd = user32.GetForegroundWindow()
@@ -46,12 +45,11 @@ def get_active_language():
 
 
 def paste_text_instantly(text_to_paste, backspace_count=0):
-    """Миттєво вставляє слово через буфер обміну (Ctrl+V) без посимвольного друку."""
     user32 = ctypes.windll.user32
 
     for _ in range(backspace_count):
-        user32.keybd_event(0x08, 0, 0, 0)  # VK_BACK down
-        user32.keybd_event(0x08, 0, 2, 0)  # VK_BACK up
+        user32.keybd_event(0x08, 0, 0, 0)
+        user32.keybd_event(0x08, 0, 2, 0)
 
     old_clipboard = None
     try:
@@ -68,10 +66,10 @@ def paste_text_instantly(text_to_paste, backspace_count=0):
             pass
         return
 
-    user32.keybd_event(0x11, 0, 0, 0)  # Ctrl down
-    user32.keybd_event(0x56, 0, 0, 0)  # V down
-    user32.keybd_event(0x56, 0, 2, 0)  # V up
-    user32.keybd_event(0x11, 0, 2, 0)  # Ctrl up
+    user32.keybd_event(0x11, 0, 0, 0)
+    user32.keybd_event(0x56, 0, 0, 0)
+    user32.keybd_event(0x56, 0, 2, 0)
+    user32.keybd_event(0x11, 0, 2, 0)
 
     if old_clipboard is not None:
         def restore_cb():
@@ -143,7 +141,6 @@ def show_setup_dialog(current_settings, force_open=False):
 
     dialog.protocol("WM_DELETE_WINDOW", on_close)
 
-    # 1. API ключ
     tk.Label(
         dialog,
         text="1. Google Gemini API ключ:",
@@ -186,7 +183,6 @@ def show_setup_dialog(current_settings, force_open=False):
         cursor="hand2",
     ).pack(side="right", ipady=3)
 
-    # 2. Файл українського словника (UA)
     tk.Label(
         dialog,
         text="2. Український словник (ua.dic):",
@@ -236,7 +232,6 @@ def show_setup_dialog(current_settings, force_open=False):
         cursor="hand2",
     ).pack(side="right", ipady=3)
 
-    # 3. Файл англійського словника (EN)
     tk.Label(
         dialog,
         text="3. Англійський словник (en.dic):",
@@ -281,7 +276,6 @@ def show_setup_dialog(current_settings, force_open=False):
         cursor="hand2",
     ).pack(side="right", ipady=3)
 
-    # Кнопка збереження
     def on_save_and_start():
         entered_api = api_var.get().strip()
         entered_ua = ua_var.get().strip()
@@ -623,4 +617,59 @@ class HVKOverlayBar:
         except Exception:
             pass
 
-        if key
+        if key == keyboard.Key.backspace:
+            with self.state_lock:
+                if self.current_prefix:
+                    self.current_prefix = self.current_prefix[:-1]
+                    prefix_snapshot = self.current_prefix
+                else:
+                    prefix_snapshot = ""
+            if prefix_snapshot:
+                matches = self.predictor.get_prefix_matches(
+                    prefix_snapshot, lang, limit=self.num_suggestions
+                )
+                self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
+            else:
+                self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+
+        elif key in (keyboard.Key.space, keyboard.Key.enter):
+            with self.state_lock:
+                finished_word = self.current_prefix.strip()
+                self.current_prefix = ""
+                if finished_word:
+                    self.context_words.append(finished_word)
+                    if len(self.context_words) > 15:
+                        self.context_words.pop(0)
+                self.ai_request_id += 1
+                req_id = self.ai_request_id
+                recent_snapshot = list(self.context_words)
+
+            if finished_word:
+                self.predictor.learn_word(finished_word)
+
+            if recent_snapshot:
+                self.root.after(0, lambda: self.update_buttons(["..."], is_ai=True))
+                threading.Thread(
+                    target=self.fetch_ai_next_words,
+                    args=(recent_snapshot, req_id, lang),
+                    daemon=True,
+                ).start()
+            else:
+                self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+
+    def run(self):
+        listener = keyboard.Listener(on_press=self.on_key_press)
+        listener.daemon = True
+        listener.start()
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    settings = load_config()
+    settings = show_setup_dialog(settings, force_open=False)
+    predictor = SmartPredictor(
+        settings.get("ua_dict_path", ""),
+        settings.get("en_dict_path", ""),
+    )
+    app = HVKOverlayBar(settings, predictor)
+    app.run()
