@@ -1,5 +1,6 @@
 import configparser
 import ctypes
+from ctypes import wintypes
 import os
 import re
 import sqlite3
@@ -30,6 +31,44 @@ TEXT_COLOR = "#F3F3F3"
 ACCENT_COLOR = "#4FC3F7"
 HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
 
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+VK_BACK = 0x08
+VK_CONTROL = 0x11
+VK_V = 0x56
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("union", _INPUT_UNION),
+    ]
+
+
+def _make_key_input(vk, flags=0):
+    inp = INPUT()
+    inp.type = INPUT_KEYBOARD
+    inp.union.ki.wVk = vk
+    inp.union.ki.wScan = 0
+    inp.union.ki.dwFlags = flags
+    inp.union.ki.time = 0
+    inp.union.ki.dwExtraInfo = None
+    return inp
+
 
 def get_active_language():
     try:
@@ -46,12 +85,6 @@ def get_active_language():
 
 
 def paste_text_instantly(text_to_paste, backspace_count=0):
-    user32 = ctypes.windll.user32
-
-    for _ in range(backspace_count):
-        user32.keybd_event(0x08, 0, 0, 0)
-        user32.keybd_event(0x08, 0, 2, 0)
-
     old_clipboard = None
     try:
         win32clipboard.OpenClipboard()
@@ -67,10 +100,18 @@ def paste_text_instantly(text_to_paste, backspace_count=0):
             pass
         return
 
-    user32.keybd_event(0x11, 0, 0, 0)
-    user32.keybd_event(0x56, 0, 0, 0)
-    user32.keybd_event(0x56, 0, 2, 0)
-    user32.keybd_event(0x11, 0, 2, 0)
+    events = []
+    for _ in range(backspace_count):
+        events.append(_make_key_input(VK_BACK, 0))
+        events.append(_make_key_input(VK_BACK, KEYEVENTF_KEYUP))
+
+    events.append(_make_key_input(VK_CONTROL, 0))
+    events.append(_make_key_input(VK_V, 0))
+    events.append(_make_key_input(VK_V, KEYEVENTF_KEYUP))
+    events.append(_make_key_input(VK_CONTROL, KEYEVENTF_KEYUP))
+
+    arr = (INPUT * len(events))(*events)
+    ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
 
     if old_clipboard is not None:
         def restore_cb():
@@ -335,7 +376,7 @@ class SmartPredictor:
         lang = self._detect_word_lang(word)
         w_low = word.lower()
         if w_low not in self.words_freq[lang] or freq > self.words_freq[lang][w_low][1]:
-            self.words_freq[lang][w_low] = (word, freq)
+            self.words_freq[lang][w_low] = (word.lower(), freq)
             first_ch = w_low[0]
             self.prefix_index[lang].setdefault(first_ch, set()).add(w_low)
 
@@ -365,6 +406,13 @@ class SmartPredictor:
                 self.prefix_index[lang].setdefault(w_low[0], set()).add(w_low)
 
     def _init_db(self, storage_dir):
+        self._read_dic_file(self.ua_dict_path, forced_lang="uk", base_boost=0)
+        self._read_dic_file(self.en_dict_path, forced_lang="en", base_boost=0)
+
+        custom_dic = os.path.join(storage_dir, "custom.dic")
+        if os.path.isfile(custom_dic):
+            self._read_dic_file(custom_dic, forced_lang=None, base_boost=50)
+
         conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
         c.execute("CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER)")
@@ -374,26 +422,17 @@ class SmartPredictor:
                 self._add_word_to_memory(w, f)
         conn.close()
 
-        self._read_dic_file(self.ua_dict_path, forced_lang="uk", base_boost=0)
-        self._read_dic_file(self.en_dict_path, forced_lang="en", base_boost=0)
-
-        custom_dic = os.path.join(storage_dir, "custom.dic")
-        if os.path.isfile(custom_dic):
-            self._read_dic_file(custom_dic, forced_lang=None, base_boost=50)
-
-    def learn_word(self, word, force_new=False):
+    def learn_word(self, word):
         clean = re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", word)
-        if len(clean) < 3 or len(clean) > 35:
+        if len(clean) < 2 or len(clean) > 35:
             return
         lang = self._detect_word_lang(clean)
         w_low = clean.lower()
-        if not force_new and w_low not in self.words_freq[lang]:
-            return
         current_freq = self.words_freq[lang][w_low][1] if w_low in self.words_freq[lang] else 10
-        new_freq = current_freq + 5
-        self._add_word_to_memory(clean, new_freq)
+        new_freq = current_freq + 50
+        self._add_word_to_memory(w_low, new_freq)
         threading.Thread(
-            target=self._save_to_db, args=(clean, new_freq), daemon=True
+            target=self._save_to_db, args=(w_low, new_freq), daemon=True
         ).start()
 
     def _save_to_db(self, word, freq):
@@ -443,7 +482,7 @@ class SmartPredictor:
                 orig_word, freq = target_dict[w_low]
                 exact_matches.append((orig_word, freq, w_low == p_low))
 
-        exact_matches.sort(key=lambda x: (not x[2], -x[1], len(x[0])))
+        exact_matches.sort(key=lambda x: (-x[1], not x[2], len(x[0])))
         results = []
         seen = set()
         for orig_word, _, _ in exact_matches[:limit]:
@@ -692,7 +731,7 @@ class HVKOverlayBar:
             return
         lang = self.predictor._detect_word_lang(chosen)
         with self.state_lock:
-            chars_to_erase = len(self.current_prefix)
+            typed = self.current_prefix
             self.current_prefix = ""
             self.context_words.append(chosen)
             if len(self.context_words) > 15:
@@ -701,8 +740,13 @@ class HVKOverlayBar:
             req_id = self.ai_request_id
             recent_snapshot = list(self.context_words)
 
-        self.predictor.learn_word(chosen, force_new=True)
-        paste_text_instantly(chosen + " ", backspace_count=chars_to_erase)
+        self.predictor.learn_word(chosen)
+
+        if typed and chosen.lower().startswith(typed.lower()):
+            tail = chosen[len(typed):] + " "
+            paste_text_instantly(tail, backspace_count=0)
+        else:
+            paste_text_instantly(chosen + " ", backspace_count=len(typed))
 
         self.update_buttons(["..."], is_ai=True)
         threading.Thread(
@@ -735,6 +779,31 @@ class HVKOverlayBar:
             return buf.value[0]
         return ""
 
+    def _commit_word(self, finished_word, trigger_ai=True):
+        with self.state_lock:
+            self.current_prefix = ""
+            if finished_word:
+                self.context_words.append(finished_word)
+                if len(self.context_words) > 15:
+                    self.context_words.pop(0)
+            self.ai_request_id += 1
+            req_id = self.ai_request_id
+            recent_snapshot = list(self.context_words)
+
+        if finished_word:
+            self.predictor.learn_word(finished_word)
+
+        if trigger_ai and recent_snapshot:
+            lang = self.predictor._detect_word_lang(recent_snapshot[-1])
+            self.root.after(0, lambda: self.update_buttons(["..."], is_ai=True))
+            threading.Thread(
+                target=self.fetch_ai_next_words,
+                args=(recent_snapshot, req_id, lang),
+                daemon=True,
+            ).start()
+        else:
+            self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+
     def on_key_press(self, key):
         if key == keyboard.Key.backspace:
             with self.state_lock:
@@ -755,32 +824,20 @@ class HVKOverlayBar:
         if key in (keyboard.Key.space, keyboard.Key.enter):
             with self.state_lock:
                 finished_word = self.current_prefix.strip()
-                self.current_prefix = ""
-                if finished_word:
-                    self.context_words.append(finished_word)
-                    if len(self.context_words) > 15:
-                        self.context_words.pop(0)
-                self.ai_request_id += 1
-                req_id = self.ai_request_id
-                recent_snapshot = list(self.context_words)
-
-            if finished_word:
-                self.predictor.learn_word(finished_word, force_new=False)
-
-            if recent_snapshot:
-                lang = self.predictor._detect_word_lang(recent_snapshot[-1])
-                self.root.after(0, lambda: self.update_buttons(["..."], is_ai=True))
-                threading.Thread(
-                    target=self.fetch_ai_next_words,
-                    args=(recent_snapshot, req_id, lang),
-                    daemon=True,
-                ).start()
-            else:
-                self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+            self._commit_word(finished_word, trigger_ai=True)
             return
 
         ch = self._extract_char_from_key(key)
-        if ch and re.match(r"[а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", ch):
+        if not ch:
+            return
+
+        if ch in (",", ".", "!", "?", ";", ":"):
+            with self.state_lock:
+                finished_word = self.current_prefix.strip()
+            self._commit_word(finished_word, trigger_ai=False)
+            return
+
+        if re.match(r"[а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", ch):
             with self.state_lock:
                 self.current_prefix += ch
                 prefix_snapshot = self.current_prefix
