@@ -24,6 +24,7 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
 
 BG_COLOR = "#1E1E1E"
 BTN_BG = "#2D2D30"
+BTN_CENTER_BG = "#36363A"
 BTN_HOVER = "#3E3E42"
 CLOSE_HOVER = "#C42B1C"
 TEXT_COLOR = "#F3F3F3"
@@ -148,14 +149,16 @@ def load_config():
     if os.path.exists(CONFIG_PATH):
         cfg.read(CONFIG_PATH, encoding="utf-8")
         if "SETTINGS" in cfg:
-            return dict(cfg["SETTINGS"])
+            data = dict(cfg["SETTINGS"])
+            data["num_suggestions"] = "3"
+            return data
     return {
         "gemini_api_key": "",
         "gemini_model": "gemini-2.5-flash",
         "ua_dict_path": "",
         "en_dict_path": "",
         "bar_height": "38",
-        "num_suggestions": "4",
+        "num_suggestions": "3",
     }
 
 
@@ -344,6 +347,7 @@ def show_setup_dialog(current_settings, force_open=False):
         new_cfg["gemini_api_key"] = entered_api
         new_cfg["ua_dict_path"] = entered_ua
         new_cfg["en_dict_path"] = entered_en
+        new_cfg["num_suggestions"] = "3"
         save_config(new_cfg)
         result.update(new_cfg)
         dialog.destroy()
@@ -368,7 +372,7 @@ def show_setup_dialog(current_settings, force_open=False):
     return result if result else current_settings
 
 
-class SmartPredictor:
+class SwiftPredictor:
     def __init__(self, ua_dict_path, en_dict_path):
         self.ua_dict_path = ua_dict_path
         self.en_dict_path = en_dict_path
@@ -380,19 +384,23 @@ class SmartPredictor:
         self.words_freq = {"uk": {}, "en": {}}
         self.prefix_index = {"uk": {}, "en": {}}
         self.bigrams = {}
+        self.trigrams = {}
         self._init_db(storage_dir)
 
     @staticmethod
     def _detect_word_lang(word):
         return "uk" if re.search(r"[а-яА-ЯіІїЇєЄґҐ]", word) else "en"
 
+    @staticmethod
+    def _clean_token(word):
+        return re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", word).lower()
+
     def _add_word_to_memory(self, word, freq):
         lang = self._detect_word_lang(word)
         w_low = word.lower()
         if w_low not in self.words_freq[lang] or freq > self.words_freq[lang][w_low][1]:
-            self.words_freq[lang][w_low] = (word.lower(), freq)
-            first_ch = w_low[0]
-            self.prefix_index[lang].setdefault(first_ch, set()).add(w_low)
+            self.words_freq[lang][w_low] = (w_low, freq)
+            self.prefix_index[lang].setdefault(w_low[0], set()).add(w_low)
 
     def _read_dic_file(self, file_path, forced_lang=None, base_boost=0):
         if not file_path or not os.path.isfile(file_path):
@@ -431,42 +439,63 @@ class SmartPredictor:
         c = conn.cursor()
         c.execute("CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER)")
         c.execute(
-            "CREATE TABLE IF NOT EXISTS word_pairs (prev_word TEXT, next_word TEXT, freq INTEGER, PRIMARY KEY (prev_word, next_word))"
+            "CREATE TABLE IF NOT EXISTS word_pairs "
+            "(prev_word TEXT, next_word TEXT, freq INTEGER, PRIMARY KEY (prev_word, next_word))"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS word_trigrams "
+            "(w1 TEXT, w2 TEXT, w3 TEXT, freq INTEGER, PRIMARY KEY (w1, w2, w3))"
         )
         c.execute("SELECT word, freq FROM user_words")
         for w, f in c.fetchall():
             if w and len(w) >= 2:
                 self._add_word_to_memory(w, f)
+
         c.execute("SELECT prev_word, next_word, freq FROM word_pairs")
         for pw, nw, f in c.fetchall():
             if pw and nw:
                 self.bigrams.setdefault(pw.lower(), {})[nw.lower()] = f
+
+        c.execute("SELECT w1, w2, w3, freq FROM word_trigrams")
+        for w1, w2, w3, f in c.fetchall():
+            if w1 and w2 and w3:
+                self.trigrams.setdefault((w1.lower(), w2.lower()), {})[w3.lower()] = f
         conn.close()
 
-    def learn_word(self, word, prev_word=None):
-        clean = re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", word)
-        if len(clean) < 2 or len(clean) > 35:
+    def learn_sequence(self, word, prev_word=None, prev_prev_word=None):
+        w_low = self._clean_token(word)
+        if len(w_low) < 2 or len(w_low) > 35:
             return
-        lang = self._detect_word_lang(clean)
-        w_low = clean.lower()
+        lang = self._detect_word_lang(w_low)
         current_freq = self.words_freq[lang][w_low][1] if w_low in self.words_freq[lang] else 10
-        new_freq = current_freq + 50
+        new_freq = current_freq + 80
         self._add_word_to_memory(w_low, new_freq)
 
         pair_to_save = None
-        if prev_word:
-            clean_prev = re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", prev_word).lower()
-            if len(clean_prev) >= 2 and clean_prev != w_low:
-                pair_dict = self.bigrams.setdefault(clean_prev, {})
-                pair_freq = pair_dict.get(w_low, 0) + 1
-                pair_dict[w_low] = pair_freq
-                pair_to_save = (clean_prev, w_low, pair_freq)
+        trigram_to_save = None
+
+        p1 = self._clean_token(prev_word) if prev_word else ""
+        p2 = self._clean_token(prev_prev_word) if prev_prev_word else ""
+
+        if len(p1) >= 2 and p1 != w_low:
+            pair_dict = self.bigrams.setdefault(p1, {})
+            pair_freq = pair_dict.get(w_low, 0) + 2
+            pair_dict[w_low] = pair_freq
+            pair_to_save = (p1, w_low, pair_freq)
+
+        if len(p2) >= 2 and len(p1) >= 2 and not (p2 == p1 == w_low):
+            tri_dict = self.trigrams.setdefault((p2, p1), {})
+            tri_freq = tri_dict.get(w_low, 0) + 3
+            tri_dict[w_low] = tri_freq
+            trigram_to_save = (p2, p1, w_low, tri_freq)
 
         threading.Thread(
-            target=self._save_to_db, args=(w_low, new_freq, pair_to_save), daemon=True
+            target=self._save_to_db,
+            args=(w_low, new_freq, pair_to_save, trigram_to_save),
+            daemon=True,
         ).start()
 
-    def _save_to_db(self, word, freq, pair_to_save=None):
+    def _save_to_db(self, word, freq, pair_to_save=None, trigram_to_save=None):
         conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
         c.execute(
@@ -480,18 +509,57 @@ class SmartPredictor:
                 "ON CONFLICT(prev_word, next_word) DO UPDATE SET freq = ?",
                 (pw, nw, pf, pf),
             )
+        if trigram_to_save:
+            w1, w2, w3, tf = trigram_to_save
+            c.execute(
+                "INSERT INTO word_trigrams (w1, w2, w3, freq) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(w1, w2, w3) DO UPDATE SET freq = ?",
+                (w1, w2, w3, tf, tf),
+            )
         conn.commit()
         conn.close()
 
-    def get_local_next_words(self, prev_word, limit=2):
-        if not prev_word:
+    def get_swift_next_predictions(self, context_words, limit=3):
+        if not context_words:
             return []
-        clean_prev = re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", prev_word).lower()
-        pair_dict = self.bigrams.get(clean_prev, {})
-        if not pair_dict:
-            return []
-        sorted_pairs = sorted(pair_dict.items(), key=lambda x: x[1], reverse=True)
-        return [w for w, _ in sorted_pairs[:limit]]
+
+        results = []
+        seen = set()
+
+        w_last = self._clean_token(context_words[-1])
+        w_prev = self._clean_token(context_words[-2]) if len(context_words) >= 2 else ""
+
+        if w_prev and w_last:
+            tri_candidates = self.trigrams.get((w_prev, w_last), {})
+            for next_w, _ in sorted(tri_candidates.items(), key=lambda x: x[1], reverse=True):
+                if next_w not in seen:
+                    results.append(next_w)
+                    seen.add(next_w)
+                if len(results) >= limit:
+                    return results
+
+        if w_last:
+            bi_candidates = self.bigrams.get(w_last, {})
+            for next_w, bi_freq in sorted(bi_candidates.items(), key=lambda x: x[1], reverse=True):
+                if next_w not in seen:
+                    tri_cont = self.trigrams.get((w_last, next_w), {})
+                    if tri_cont:
+                        top_w3, top_f3 = max(tri_cont.items(), key=lambda x: x[1])
+                        if top_f3 >= 4 and bi_freq >= 4:
+                            phrase = f"{next_w} {top_w3}"
+                            results.append(phrase)
+                            seen.add(next_w)
+                            seen.add(phrase)
+                            if len(results) >= limit:
+                                return results
+                            continue
+
+                    results.append(next_w)
+                    seen.add(next_w)
+                if len(results) >= limit:
+                    return results
+
+        return results[:limit]
 
     @staticmethod
     def _damerau_levenshtein(s1, s2):
@@ -515,7 +583,7 @@ class SmartPredictor:
                         return 1
         return dp[len2]
 
-    def get_prefix_matches(self, prefix, lang=None, limit=4):
+    def get_prefix_matches(self, prefix, context_words=None, lang=None, limit=3):
         if not prefix:
             return []
         detected_lang = lang if lang else self._detect_word_lang(prefix)
@@ -524,11 +592,18 @@ class SmartPredictor:
         target_dict = self.words_freq.get(detected_lang, {})
         candidates = self.prefix_index.get(detected_lang, {}).get(p_low[0], set())
 
+        context_boost_words = set()
+        if context_words:
+            for w in self.get_swift_next_predictions(context_words, limit=5):
+                first_token = w.split()[0].lower()
+                context_boost_words.add(first_token)
+
         exact_matches = []
         for w_low in candidates:
             if w_low.startswith(p_low):
                 orig_word, freq = target_dict[w_low]
-                exact_matches.append((orig_word, freq, w_low == p_low))
+                boost = 5000 if w_low in context_boost_words else 0
+                exact_matches.append((orig_word, freq + boost, w_low == p_low))
 
         exact_matches.sort(key=lambda x: (-x[1], not x[2], len(x[0])))
         results = []
@@ -602,7 +677,7 @@ class HVKOverlayBar:
         self.settings = settings
         self.predictor = predictor
         self.bar_height = int(settings.get("bar_height", "38"))
-        self.num_suggestions = int(settings.get("num_suggestions", "4"))
+        self.num_suggestions = 3
 
         self.context_words = []
         self.current_prefix = ""
@@ -638,10 +713,11 @@ class HVKOverlayBar:
 
         self.buttons = []
         for i in range(self.num_suggestions):
+            base_bg = BTN_CENTER_BG if i == 1 else BTN_BG
             btn = tk.Button(
                 self.root,
                 text="",
-                bg=BTN_BG,
+                bg=base_bg,
                 fg=TEXT_COLOR,
                 activebackground=BTN_HOVER,
                 activeforeground="#FFFFFF",
@@ -709,7 +785,7 @@ class HVKOverlayBar:
         self.is_visible = False
         updated = show_setup_dialog(self.settings, force_open=True)
         self.settings.update(updated)
-        self.predictor = SmartPredictor(
+        self.predictor = SwiftPredictor(
             self.settings.get("ua_dict_path", ""),
             self.settings.get("en_dict_path", ""),
         )
@@ -735,34 +811,48 @@ class HVKOverlayBar:
                 self.is_visible = False
         self.root.after(100, self._track_hvk_position)
 
-    def update_buttons(self, words, is_ai=False):
-        color = ACCENT_COLOR if is_ai else TEXT_COLOR
-        for i in range(self.num_suggestions):
-            word = words[i] if i < len(words) else ""
-            self.current_suggestions[i] = word
-            self.buttons[i].config(text=word, fg=color)
+    def _arrange_swift_slots(self, ranked_words):
+        slots = ["", "", ""]
+        if len(ranked_words) >= 1:
+            slots[1] = ranked_words[0]
+        if len(ranked_words) >= 2:
+            slots[0] = ranked_words[1]
+        if len(ranked_words) >= 3:
+            slots[2] = ranked_words[2]
+        return slots
 
-    def fetch_ai_next_words(self, recent_words, req_id, lang, local_seed=None):
-        local_seed = list(local_seed) if local_seed else []
+    def update_buttons(self, ranked_words, is_ai=False):
+        slots = self._arrange_swift_slots(ranked_words)
+        for i in range(self.num_suggestions):
+            word = slots[i]
+            self.current_suggestions[i] = word
+            if i == 1 and word:
+                fg_color = ACCENT_COLOR
+            else:
+                fg_color = ACCENT_COLOR if is_ai else TEXT_COLOR
+            self.buttons[i].config(text=word, fg=fg_color)
+
+    def fetch_ai_fallback_words(self, recent_words, req_id, lang, existing_local):
         api_key = self.settings.get("gemini_api_key", "").strip()
         model = self.settings.get("gemini_model", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 
         if not recent_words or not api_key:
-            with self.state_lock:
-                if req_id == self.ai_request_id and self.current_prefix == "":
-                    self.root.after(0, lambda: self.update_buttons(local_seed, is_ai=bool(local_seed)))
+            return
+
+        needed = self.num_suggestions - len(existing_local)
+        if needed <= 0:
             return
 
         lang_name = "українською мовою" if lang == "uk" else "англійською мовою (English)"
-        phrase = " ".join(recent_words[-10:])
+        phrase = " ".join(recent_words[-8:])
+        exclude_note = f" Не повторюй ці слова: {', '.join(existing_local)}." if existing_local else ""
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         prompt = (
-            f"Ти підказка наступного слова для клавіатури. Користувач щойно написав: «{phrase}».\n"
-            f"Запропонуй {self.num_suggestions} різних, найбільш природних НАСТУПНИХ слів виключно {lang_name}, "
-            f"які продовжують фразу в різних поширених контекстах (наприклад, для «привіт» -> як, що, друже, радий).\n"
-            f"Відповідай ТІЛЬКИ списком з {self.num_suggestions} слів через кому, без лапок, нумерації та пояснень."
+            f"Ти предиктивна клавіатура SwiftKey. Користувач написав: «{phrase}».\n"
+            f"Назви рівно {needed} найімовірніших наступних слова виключно {lang_name}.{exclude_note}\n"
+            f"Виведи ТІЛЬКИ {needed} слів через кому, без лапок, крапок і пояснень."
         )
-        gen_cfg = {"temperature": 0.4, "maxOutputTokens": 120}
+        gen_cfg = {"temperature": 0.3, "maxOutputTokens": 100}
         if "2.5" in model:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
@@ -772,7 +862,7 @@ class HVKOverlayBar:
         }
         ai_words = []
         try:
-            resp = requests.post(url, json=payload, timeout=6)
+            resp = requests.post(url, json=payload, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
                 candidates = data.get("candidates", [])
@@ -784,56 +874,57 @@ class HVKOverlayBar:
         except Exception:
             ai_words = []
 
-        merged = []
-        seen = set()
-        for w in local_seed + ai_words:
-            w_low = w.lower()
-            if w_low and w_low not in seen:
-                merged.append(w_low)
-                seen.add(w_low)
+        if not ai_words:
+            return
+
+        merged = list(existing_local)
+        seen = {w.lower() for w in merged}
+        for w in ai_words:
+            if w not in seen:
+                merged.append(w)
+                seen.add(w)
             if len(merged) >= self.num_suggestions:
                 break
 
         with self.state_lock:
             if req_id == self.ai_request_id and self.current_prefix == "":
-                self.root.after(0, lambda: self.update_buttons(merged, is_ai=bool(merged)))
+                self.root.after(0, lambda: self.update_buttons(merged, is_ai=True))
 
     def _trigger_next_word_prediction(self, recent_snapshot, req_id, lang):
-        last_word = recent_snapshot[-1] if recent_snapshot else ""
-        local_next = self.predictor.get_local_next_words(last_word, limit=max(1, self.num_suggestions // 2))
-        api_key = self.settings.get("gemini_api_key", "").strip()
+        local_ranked = self.predictor.get_swift_next_predictions(
+            recent_snapshot, limit=self.num_suggestions
+        )
+        self.root.after(0, lambda: self.update_buttons(local_ranked, is_ai=bool(local_ranked)))
 
-        if local_next:
-            self.root.after(0, lambda: self.update_buttons(local_next, is_ai=True))
-        elif api_key:
-            self.root.after(0, lambda: self.update_buttons(["..."], is_ai=True))
-        else:
-            self.root.after(0, lambda: self.update_buttons([], is_ai=False))
-
-        if api_key and recent_snapshot:
-            threading.Thread(
-                target=self.fetch_ai_next_words,
-                args=(recent_snapshot, req_id, lang, local_next),
-                daemon=True,
-            ).start()
+        if len(local_ranked) < self.num_suggestions:
+            api_key = self.settings.get("gemini_api_key", "").strip()
+            if api_key and recent_snapshot:
+                threading.Thread(
+                    target=self.fetch_ai_fallback_words,
+                    args=(recent_snapshot, req_id, lang, local_ranked),
+                    daemon=True,
+                ).start()
 
     def on_suggestion_click(self, idx):
         chosen = self.current_suggestions[idx]
-        if not chosen or chosen == "...":
+        if not chosen:
             return
         lang = self.predictor._detect_word_lang(chosen)
+        chosen_tokens = chosen.split()
+
         with self.state_lock:
             typed = self.current_prefix
-            prev_word = self.context_words[-1] if self.context_words else None
             self.current_prefix = ""
-            self.context_words.append(chosen)
-            if len(self.context_words) > 15:
-                self.context_words.pop(0)
+            for tok in chosen_tokens:
+                p1 = self.context_words[-1] if len(self.context_words) >= 1 else None
+                p2 = self.context_words[-2] if len(self.context_words) >= 2 else None
+                self.predictor.learn_sequence(tok, prev_word=p1, prev_prev_word=p2)
+                self.context_words.append(tok)
+                if len(self.context_words) > 15:
+                    self.context_words.pop(0)
             self.ai_request_id += 1
             req_id = self.ai_request_id
             recent_snapshot = list(self.context_words)
-
-        self.predictor.learn_word(chosen, prev_word=prev_word)
 
         self.is_injecting = True
         try:
@@ -871,11 +962,13 @@ class HVKOverlayBar:
             return buf.value[0]
         return ""
 
-    def _commit_word(self, finished_word, trigger_ai=True):
+    def _commit_word(self, finished_word, trigger_next=True):
         with self.state_lock:
             self.current_prefix = ""
-            prev_word = self.context_words[-1] if self.context_words else None
             if finished_word:
+                p1 = self.context_words[-1] if len(self.context_words) >= 1 else None
+                p2 = self.context_words[-2] if len(self.context_words) >= 2 else None
+                self.predictor.learn_sequence(finished_word, prev_word=p1, prev_prev_word=p2)
                 self.context_words.append(finished_word)
                 if len(self.context_words) > 15:
                     self.context_words.pop(0)
@@ -883,15 +976,10 @@ class HVKOverlayBar:
             req_id = self.ai_request_id
             recent_snapshot = list(self.context_words)
 
-        if finished_word:
-            self.predictor.learn_word(finished_word, prev_word=prev_word)
-
-        if trigger_ai and recent_snapshot:
+        if trigger_next and recent_snapshot:
             lang = self.predictor._detect_word_lang(recent_snapshot[-1])
             self._trigger_next_word_prediction(recent_snapshot, req_id, lang)
-        elif not trigger_ai:
-            pass
-        else:
+        elif not recent_snapshot:
             self.root.after(0, lambda: self.update_buttons([], is_ai=False))
 
     def on_key_press(self, key):
@@ -905,9 +993,11 @@ class HVKOverlayBar:
                     prefix_snapshot = self.current_prefix
                 else:
                     prefix_snapshot = ""
+                ctx_snapshot = list(self.context_words)
+
             if prefix_snapshot:
                 matches = self.predictor.get_prefix_matches(
-                    prefix_snapshot, limit=self.num_suggestions
+                    prefix_snapshot, context_words=ctx_snapshot, limit=self.num_suggestions
                 )
                 self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
             else:
@@ -917,7 +1007,7 @@ class HVKOverlayBar:
         if key in (keyboard.Key.space, keyboard.Key.enter):
             with self.state_lock:
                 finished_word = self.current_prefix.strip()
-            self._commit_word(finished_word, trigger_ai=True)
+            self._commit_word(finished_word, trigger_next=True)
             return
 
         ch = self._extract_char_from_key(key)
@@ -927,16 +1017,17 @@ class HVKOverlayBar:
         if ch in (",", ".", "!", "?", ";", ":"):
             with self.state_lock:
                 finished_word = self.current_prefix.strip()
-            self._commit_word(finished_word, trigger_ai=False)
+            self._commit_word(finished_word, trigger_next=False)
             return
 
         if re.match(r"[а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", ch):
             with self.state_lock:
                 self.current_prefix += ch
                 prefix_snapshot = self.current_prefix
+                ctx_snapshot = list(self.context_words)
                 self.ai_request_id += 1
             matches = self.predictor.get_prefix_matches(
-                prefix_snapshot, limit=self.num_suggestions
+                prefix_snapshot, context_words=ctx_snapshot, limit=self.num_suggestions
             )
             self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
 
@@ -950,7 +1041,7 @@ class HVKOverlayBar:
 if __name__ == "__main__":
     settings = load_config()
     settings = show_setup_dialog(settings, force_open=False)
-    predictor = SmartPredictor(
+    predictor = SwiftPredictor(
         settings.get("ua_dict_path", ""),
         settings.get("en_dict_path", ""),
     )
