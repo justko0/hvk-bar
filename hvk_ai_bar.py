@@ -31,8 +31,14 @@ TEXT_COLOR = "#F3F3F3"
 ACCENT_COLOR = "#4FC3F7"
 HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
 
-FREQ_URL = "https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/uk/uk_full.txt"
-VESUM_URL = "https://raw.githubusercontent.com/brown-uk/dict_uk/master/data/dict/base.lst"
+FREQ_URL = (
+    "https://raw.githubusercontent.com/hermitdave/"
+    "FrequencyWords/master/content/2018/uk/uk_full.txt"
+)
+VESUM_URL = (
+    "https://raw.githubusercontent.com/brown-uk/"
+    "dict_uk/master/data/dict/base.lst"
+)
 
 UK_WORD_RE = re.compile(r"^[а-яіїєґ][а-яіїєґ'-]{1,34}$")
 BAD_CHARS_RE = re.compile(r"[ыэъёЫЭЪЁ0-9]")
@@ -84,7 +90,11 @@ KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 VK_BACK = 0x08
 
-ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+ULONG_PTR = (
+    ctypes.c_uint64
+    if ctypes.sizeof(ctypes.c_void_p) == 8
+    else ctypes.c_uint32
+)
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -199,7 +209,7 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
 
     vesum_valid = set()
     if progress_cb:
-        progress_cb("Завантаження еталонного словника ВЕСУМ...")
+        progress_cb("Завантаження словника ВЕСУМ...")
     try:
         resp_v = requests.get(VESUM_URL, timeout=25)
         if resp_v.status_code == 200:
@@ -215,7 +225,7 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
 
     word_scores = {}
     if progress_cb:
-        progress_cb("Завантаження частотного словника живого мовлення...")
+        progress_cb("Завантаження частотного словника...")
     resp_f = requests.get(FREQ_URL, timeout=25)
     resp_f.raise_for_status()
     for line in resp_f.text.splitlines():
@@ -233,7 +243,11 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
         if raw_count < 3:
             continue
 
-        is_verified = (not vesum_valid) or (word in vesum_valid) or (raw_count >= 25)
+        is_verified = (
+            (not vesum_valid)
+            or (word in vesum_valid)
+            or (raw_count >= 25)
+        )
         if not is_verified:
             continue
 
@@ -249,18 +263,23 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
             word_scores[w] = 4
 
     if progress_cb:
-        progress_cb("Формування бази контексту та біграм...")
+        progress_cb("Формування бази контексту...")
 
     conn = sqlite3.connect(db_path)
     c = conn.cursor()
-    c.execute("CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER)")
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS user_words "
+        "(word TEXT PRIMARY KEY, freq INTEGER)"
+    )
     c.execute(
         "CREATE TABLE IF NOT EXISTS word_pairs "
-        "(prev_word TEXT, next_word TEXT, freq INTEGER, PRIMARY KEY (prev_word, next_word))"
+        "(prev_word TEXT, next_word TEXT, freq INTEGER, "
+        "PRIMARY KEY (prev_word, next_word))"
     )
     c.execute(
         "CREATE TABLE IF NOT EXISTS word_trigrams "
-        "(w1 TEXT, w2 TEXT, w3 TEXT, freq INTEGER, PRIMARY KEY (w1, w2, w3))"
+        "(w1 TEXT, w2 TEXT, w3 TEXT, freq INTEGER, "
+        "PRIMARY KEY (w1, w2, w3))"
     )
 
     c.executemany(
@@ -279,14 +298,18 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
             )
             if i >= 1 and tokens[i - 1] != w:
                 c.execute(
-                    "INSERT INTO word_pairs (prev_word, next_word, freq) VALUES (?, ?, 8) "
-                    "ON CONFLICT(prev_word, next_word) DO UPDATE SET freq = freq + 8",
+                    "INSERT INTO word_pairs "
+                    "(prev_word, next_word, freq) VALUES (?, ?, 8) "
+                    "ON CONFLICT(prev_word, next_word) "
+                    "DO UPDATE SET freq = freq + 8",
                     (tokens[i - 1], w),
                 )
             if i >= 2 and not (tokens[i - 2] == tokens[i - 1] == w):
                 c.execute(
-                    "INSERT INTO word_trigrams (w1, w2, w3, freq) VALUES (?, ?, ?, 8) "
-                    "ON CONFLICT(w1, w2, w3) DO UPDATE SET freq = freq + 8",
+                    "INSERT INTO word_trigrams "
+                    "(w1, w2, w3, freq) VALUES (?, ?, ?, 8) "
+                    "ON CONFLICT(w1, w2, w3) "
+                    "DO UPDATE SET freq = freq + 8",
                     (tokens[i - 2], tokens[i - 1], w),
                 )
 
@@ -331,7 +354,10 @@ def show_setup_dialog(current_settings, force_open=False):
     ua_path = current_settings.get("ua_dict_path", "").strip()
     en_path = current_settings.get("en_dict_path", "").strip()
 
-    has_valid_dict = (ua_path and os.path.isfile(ua_path)) or (en_path and os.path.isfile(en_path))
+    has_valid_dict = (
+        (ua_path and os.path.isfile(ua_path))
+        or (en_path and os.path.isfile(en_path))
+    )
     if not force_open and api_key and has_valid_dict:
         return current_settings
 
@@ -422,14 +448,16 @@ def show_setup_dialog(current_settings, force_open=False):
 
     def browse_ua():
         file_path = filedialog.askopenfilename(
-            title="Оберіть файл українського словника (ua.dic)",
+            title="Оберіть український словник",
             filetypes=[("Словники HVK", "*.dic;*.txt"), ("Усі файли", "*.*")],
         )
         if file_path:
             norm_path = os.path.normpath(file_path)
             ua_var.set(norm_path)
             if not en_var.get().strip():
-                candidate_en = os.path.join(os.path.dirname(norm_path), "en.dic")
+                candidate_en = os.path.join(
+                    os.path.dirname(norm_path), "en.dic"
+                )
                 if os.path.isfile(candidate_en):
                     en_var.set(candidate_en)
 
@@ -471,7 +499,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     def browse_en():
         file_path = filedialog.askopenfilename(
-            title="Оберіть файл англійського словника (en.dic)",
+            title="Оберіть англійський словник",
             filetypes=[("Словники HVK", "*.dic;*.txt"), ("Усі файли", "*.*")],
         )
         if file_path:
@@ -503,7 +531,10 @@ def show_setup_dialog(current_settings, force_open=False):
 
     def on_download_best():
         cur_ua = ua_var.get().strip()
-        target_dir = os.path.dirname(cur_ua) if cur_ua and os.path.exists(os.path.dirname(cur_ua)) else BASE_DIR
+        if cur_ua and os.path.exists(os.path.dirname(cur_ua)):
+            target_dir = os.path.dirname(cur_ua)
+        else:
+            target_dir = BASE_DIR
         dl_btn.config(state="disabled")
         save_btn.config(state="disabled")
 
@@ -511,19 +542,21 @@ def show_setup_dialog(current_settings, force_open=False):
             try:
                 dic_path, count = download_and_build_best_dict(
                     target_dir,
-                    progress_cb=lambda msg: dialog.after(0, lambda m=msg: status_var.set(m)),
+                    progress_cb=lambda msg: dialog.after(
+                        0, lambda m=msg: status_var.set(m)
+                    ),
                 )
 
                 def on_done():
                     ua_var.set(dic_path)
-                    status_var.set(f"Готово! Завантажено {count} слів та фраз.")
+                    status_var.set(f"Готово! Завантажено {count} слів.")
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
                 dialog.after(0, on_done)
             except Exception as err:
                 def on_err():
-                    status_var.set(f"Помилка завантаження: {err}")
+                    status_var.set(f"Помилка: {err}")
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
@@ -554,4 +587,129 @@ def show_setup_dialog(current_settings, force_open=False):
         entered_en = en_var.get().strip()
 
         if not entered_ua and not entered_en:
-            messagebox.showwarning("Увага", "
+            messagebox.showwarning(
+                "Увага",
+                "Оберіть хоча б один словник!",
+                parent=dialog,
+            )
+            return
+
+        new_cfg = dict(current_settings)
+        new_cfg["gemini_api_key"] = entered_api
+        new_cfg["ua_dict_path"] = entered_ua
+        new_cfg["en_dict_path"] = entered_en
+        new_cfg["num_suggestions"] = "3"
+        save_config(new_cfg)
+        result.update(new_cfg)
+        dialog.destroy()
+
+    save_btn = tk.Button(
+        btn_row,
+        text="Зберегти та запустити",
+        command=on_save_and_start,
+        bg="#007ACC",
+        fg="#FFFFFF",
+        activebackground="#005A9E",
+        activeforeground="#FFFFFF",
+        relief="flat",
+        font=("Segoe UI", 10, "bold"),
+        cursor="hand2",
+    )
+    save_btn.pack(side="right", ipadx=14, ipady=5)
+
+    dialog.mainloop()
+
+    if cancelled["flag"] and not force_open:
+        sys.exit(0)
+    return result if result else current_settings
+
+
+class SwiftPredictor:
+    def __init__(self, ua_dict_path, en_dict_path):
+        self.ua_dict_path = ua_dict_path
+        self.en_dict_path = en_dict_path
+
+        ref_path = ua_dict_path if ua_dict_path else en_dict_path
+        if ref_path and os.path.exists(os.path.dirname(ref_path)):
+            storage_dir = os.path.dirname(ref_path)
+        else:
+            storage_dir = BASE_DIR
+        self.db_path = os.path.join(storage_dir, "hvk_context_memory.db")
+
+        self.words_freq = {"uk": {}, "en": {}}
+        self.prefix_index = {"uk": {}, "en": {}}
+        self.bigrams = {}
+        self.trigrams = {}
+        self._init_db(storage_dir)
+
+    @staticmethod
+    def _detect_word_lang(word):
+        return "uk" if re.search(r"[а-яА-ЯіІїЇєЄґҐ]", word) else "en"
+
+    @staticmethod
+    def _clean_token(word):
+        return re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", word).lower()
+
+    def _add_word_to_memory(self, word, freq):
+        lang = self._detect_word_lang(word)
+        w_low = word.lower()
+        cur = self.words_freq[lang].get(w_low)
+        if cur is None or freq > cur[1]:
+            self.words_freq[lang][w_low] = (w_low, freq)
+            self.prefix_index[lang].setdefault(w_low[0], set()).add(w_low)
+
+    def _read_dic_file(self, file_path, forced_lang=None, base_boost=0):
+        if not file_path or not os.path.isfile(file_path):
+            return
+        lines = []
+        for enc in ("utf-8-sig", "utf-16", "cp1251"):
+            try:
+                with open(file_path, "r", encoding=enc) as f:
+                    lines = [line.strip() for line in f if line.strip()]
+                if lines:
+                    break
+            except Exception:
+                continue
+
+        total = len(lines)
+        for idx, raw_line in enumerate(lines):
+            word = raw_line.split("\t")[0].strip()
+            if not word or len(word) < 2 or word.isdigit():
+                continue
+            lang = forced_lang if forced_lang else self._detect_word_lang(word)
+            w_low = word.lower()
+            if w_low not in self.words_freq[lang]:
+                freq = max(1, (total - idx) // 500) + base_boost
+                self.words_freq[lang][w_low] = (word, freq)
+                self.prefix_index[lang].setdefault(w_low[0], set()).add(w_low)
+
+    def _init_db(self, storage_dir):
+        self._read_dic_file(self.ua_dict_path, forced_lang="uk", base_boost=0)
+        self._read_dic_file(self.en_dict_path, forced_lang="en", base_boost=0)
+
+        custom_dic = os.path.join(storage_dir, "custom.dic")
+        if os.path.isfile(custom_dic):
+            self._read_dic_file(custom_dic, forced_lang=None, base_boost=50)
+
+        conn = sqlite3.connect(self.db_path)
+        c = conn.cursor()
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS user_words "
+            "(word TEXT PRIMARY KEY, freq INTEGER)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS word_pairs "
+            "(prev_word TEXT, next_word TEXT, freq INTEGER, "
+            "PRIMARY KEY (prev_word, next_word))"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS word_trigrams "
+            "(w1 TEXT, w2 TEXT, w3 TEXT, freq INTEGER, "
+            "PRIMARY KEY (w1, w2, w3))"
+        )
+        c.execute("SELECT word, freq FROM user_words")
+        for w, f in c.fetchall():
+            if w and len(w) >= 2:
+                self._add_word_to_memory(w, f)
+
+        c.execute("SELECT prev_word,
