@@ -10,7 +10,6 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import requests
-import win32clipboard
 import win32con
 import win32gui
 import win32process
@@ -33,9 +32,21 @@ HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
 
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 VK_BACK = 0x08
-VK_CONTROL = 0x11
-VK_V = 0x56
+
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -44,12 +55,24 @@ class KEYBDINPUT(ctypes.Structure):
         ("wScan", wintypes.WORD),
         ("dwFlags", wintypes.DWORD),
         ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
     ]
 
 
 class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("ki", KEYBDINPUT)]
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
 
 
 class INPUT(ctypes.Structure):
@@ -59,14 +82,25 @@ class INPUT(ctypes.Structure):
     ]
 
 
-def _make_key_input(vk, flags=0):
+def _make_vk_input(vk, flags=0):
     inp = INPUT()
     inp.type = INPUT_KEYBOARD
     inp.union.ki.wVk = vk
     inp.union.ki.wScan = 0
     inp.union.ki.dwFlags = flags
     inp.union.ki.time = 0
-    inp.union.ki.dwExtraInfo = None
+    inp.union.ki.dwExtraInfo = 0
+    return inp
+
+
+def _make_unicode_input(ch, flags=0):
+    inp = INPUT()
+    inp.type = INPUT_KEYBOARD
+    inp.union.ki.wVk = 0
+    inp.union.ki.wScan = ord(ch)
+    inp.union.ki.dwFlags = KEYEVENTF_UNICODE | flags
+    inp.union.ki.time = 0
+    inp.union.ki.dwExtraInfo = 0
     return inp
 
 
@@ -85,49 +119,30 @@ def get_active_language():
 
 
 def paste_text_instantly(text_to_paste, backspace_count=0):
-    old_clipboard = None
-    try:
-        win32clipboard.OpenClipboard()
-        if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
-            old_clipboard = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
-        win32clipboard.EmptyClipboard()
-        win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text_to_paste)
-        win32clipboard.CloseClipboard()
-    except Exception:
-        try:
-            win32clipboard.CloseClipboard()
-        except Exception:
-            pass
-        return
-
     events = []
     for _ in range(backspace_count):
-        events.append(_make_key_input(VK_BACK, 0))
-        events.append(_make_key_input(VK_BACK, KEYEVENTF_KEYUP))
+        events.append(_make_vk_input(VK_BACK, 0))
+        events.append(_make_vk_input(VK_BACK, KEYEVENTF_KEYUP))
 
-    events.append(_make_key_input(VK_CONTROL, 0))
-    events.append(_make_key_input(VK_V, 0))
-    events.append(_make_key_input(VK_V, KEYEVENTF_KEYUP))
-    events.append(_make_key_input(VK_CONTROL, KEYEVENTF_KEYUP))
+    for ch in text_to_paste:
+        code = ord(ch)
+        if code > 0xFFFF:
+            for unit in ch.encode("utf-16-le"):
+                pass
+            high = 0xD800 + ((code - 0x10000) >> 10)
+            low = 0xDC00 + ((code - 0x10000) & 0x3FF)
+            for surrogate in (chr(high), chr(low)):
+                events.append(_make_unicode_input(surrogate, 0))
+                events.append(_make_unicode_input(surrogate, KEYEVENTF_KEYUP))
+        else:
+            events.append(_make_unicode_input(ch, 0))
+            events.append(_make_unicode_input(ch, KEYEVENTF_KEYUP))
+
+    if not events:
+        return
 
     arr = (INPUT * len(events))(*events)
     ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
-
-    if old_clipboard is not None:
-        def restore_cb():
-            time.sleep(0.12)
-            try:
-                win32clipboard.OpenClipboard()
-                win32clipboard.EmptyClipboard()
-                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, old_clipboard)
-                win32clipboard.CloseClipboard()
-            except Exception:
-                try:
-                    win32clipboard.CloseClipboard()
-                except Exception:
-                    pass
-
-        threading.Thread(target=restore_cb, daemon=True).start()
 
 
 def load_config():
@@ -562,6 +577,7 @@ class HVKOverlayBar:
         self.state_lock = threading.Lock()
         self.ai_request_id = 0
         self.listener = None
+        self.is_injecting = False
 
         self.root = tk.Tk()
         self.root.overrideredirect(True)
@@ -697,6 +713,9 @@ class HVKOverlayBar:
         api_key = self.settings.get("gemini_api_key", "").strip()
         model = self.settings.get("gemini_model", "gemini-2.5-flash")
         if not recent_words or not api_key:
+            with self.state_lock:
+                if req_id == self.ai_request_id and self.current_prefix == "":
+                    self.root.after(0, lambda: self.update_buttons([], is_ai=False))
             return
 
         lang_name = "українською мовою" if lang == "uk" else "англійською мовою (English)"
@@ -712,18 +731,19 @@ class HVKOverlayBar:
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 40},
         }
+        words = []
         try:
             resp = requests.post(url, json=payload, timeout=5)
             if resp.status_code == 200:
                 raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                words = [re.sub(r"[^\w'-]", "", w.strip()) for w in raw.split(",")]
-                words = [w for w in words if w][:self.num_suggestions]
-                if words:
-                    with self.state_lock:
-                        if req_id == self.ai_request_id and self.current_prefix == "":
-                            self.root.after(0, lambda: self.update_buttons(words, is_ai=True))
+                parsed = [re.sub(r"[^\w'-]", "", w.strip()) for w in raw.split(",")]
+                words = [w for w in parsed if w][:self.num_suggestions]
         except Exception:
-            pass
+            words = []
+
+        with self.state_lock:
+            if req_id == self.ai_request_id and self.current_prefix == "":
+                self.root.after(0, lambda: self.update_buttons(words, is_ai=bool(words)))
 
     def on_suggestion_click(self, idx):
         chosen = self.current_suggestions[idx]
@@ -742,18 +762,26 @@ class HVKOverlayBar:
 
         self.predictor.learn_word(chosen)
 
-        if typed and chosen.lower().startswith(typed.lower()):
-            tail = chosen[len(typed):] + " "
-            paste_text_instantly(tail, backspace_count=0)
-        else:
-            paste_text_instantly(chosen + " ", backspace_count=len(typed))
+        self.is_injecting = True
+        try:
+            if typed and chosen.lower().startswith(typed.lower()):
+                tail = chosen[len(typed):] + " "
+                paste_text_instantly(tail, backspace_count=0)
+            else:
+                paste_text_instantly(chosen + " ", backspace_count=len(typed))
+        finally:
+            self.root.after(60, lambda: setattr(self, "is_injecting", False))
 
-        self.update_buttons(["..."], is_ai=True)
-        threading.Thread(
-            target=self.fetch_ai_next_words,
-            args=(recent_snapshot, req_id, lang),
-            daemon=True,
-        ).start()
+        api_key = self.settings.get("gemini_api_key", "").strip()
+        if api_key:
+            self.update_buttons(["..."], is_ai=True)
+            threading.Thread(
+                target=self.fetch_ai_next_words,
+                args=(recent_snapshot, req_id, lang),
+                daemon=True,
+            ).start()
+        else:
+            self.update_buttons([], is_ai=False)
 
     @staticmethod
     def _extract_char_from_key(key):
@@ -793,7 +821,8 @@ class HVKOverlayBar:
         if finished_word:
             self.predictor.learn_word(finished_word)
 
-        if trigger_ai and recent_snapshot:
+        api_key = self.settings.get("gemini_api_key", "").strip()
+        if trigger_ai and recent_snapshot and api_key:
             lang = self.predictor._detect_word_lang(recent_snapshot[-1])
             self.root.after(0, lambda: self.update_buttons(["..."], is_ai=True))
             threading.Thread(
@@ -805,6 +834,9 @@ class HVKOverlayBar:
             self.root.after(0, lambda: self.update_buttons([], is_ai=False))
 
     def on_key_press(self, key):
+        if self.is_injecting:
+            return
+
         if key == keyboard.Key.backspace:
             with self.state_lock:
                 if self.current_prefix:
