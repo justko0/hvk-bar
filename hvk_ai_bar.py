@@ -1,50 +1,25 @@
 import configparser
 import ctypes
+import glob
 import os
 import re
 import sqlite3
 import sys
 import threading
 import tkinter as tk
+from tkinter import filedialog, messagebox
 import requests
 import win32con
 import win32gui
 import win32process
 from pynput import keyboard
 
-# Визначаємо папку, де лежить сам .exe або .py файл
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
-DB_PATH = os.path.join(BASE_DIR, "hvk_context_memory.db")
-
-
-def load_config():
-    cfg = configparser.ConfigParser()
-    if not os.path.exists(CONFIG_PATH):
-        cfg["SETTINGS"] = {
-            "gemini_api_key": "ВСТАВ_СВІЙ_API_КЛЮЧ_СЮДИ",
-            "gemini_model": "gemini-2.5-flash",
-            "dict_path": r"D:\HVK_SmartDict\Ukrainian.txt",
-            "bar_height": "38",
-            "num_suggestions": "4",
-        }
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            cfg.write(f)
-    else:
-        cfg.read(CONFIG_PATH, encoding="utf-8")
-    return cfg["SETTINGS"]
-
-
-settings = load_config()
-GEMINI_API_KEY = settings.get("gemini_api_key", "")
-GEMINI_MODEL = settings.get("gemini_model", "gemini-2.5-flash")
-DICT_PATH = settings.get("dict_path", "")
-BAR_HEIGHT = int(settings.get("bar_height", "38"))
-NUM_SUGGESTIONS = int(settings.get("num_suggestions", "4"))
 
 BG_COLOR = "#1E1E1E"
 BTN_BG = "#2D2D30"
@@ -53,20 +28,200 @@ TEXT_COLOR = "#F3F3F3"
 ACCENT_COLOR = "#4FC3F7"
 HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
 
-context_words = []
-current_prefix = ""
-state_lock = threading.Lock()
-ai_request_id = 0
-kb_controller = keyboard.Controller()
+
+def load_config():
+    cfg = configparser.ConfigParser()
+    if os.path.exists(CONFIG_PATH):
+        cfg.read(CONFIG_PATH, encoding="utf-8")
+        if "SETTINGS" in cfg:
+            return dict(cfg["SETTINGS"])
+    return {
+        "gemini_api_key": "",
+        "gemini_model": "gemini-2.5-flash",
+        "dict_dir": "",
+        "bar_height": "38",
+        "num_suggestions": "4",
+    }
+
+
+def save_config(settings_dict):
+    cfg = configparser.ConfigParser()
+    cfg["SETTINGS"] = settings_dict
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        cfg.write(f)
+
+
+def show_setup_dialog(current_settings, force_open=False):
+    """Вікно налаштувань перед запуском: введення API-ключа та вибір папки зі словниками."""
+    api_key = current_settings.get("gemini_api_key", "").strip()
+    dict_dir = current_settings.get("dict_dir", "").strip()
+
+    # Якщо налаштування вже є і не натиснуто кнопку налаштувань — пропускаємо діалог
+    if not force_open and api_key and dict_dir and os.path.isdir(dict_dir):
+        return current_settings
+
+    dialog = tk.Tk()
+    dialog.title("Налаштування HVK AI Bar")
+    dialog.geometry("500x260")
+    dialog.resizable(False, False)
+    dialog.configure(bg=BG_COLOR)
+    dialog.attributes("-topmost", True)
+
+    # Центруємо вікно на екрані
+    dialog.update_idletasks()
+    x = (dialog.winfo_screenwidth() // 2) - 250
+    y = (dialog.winfo_screenheight() // 2) - 130
+    dialog.geometry(f"+{x}+{y}")
+
+    result = {}
+    cancelled = {"flag": False}
+
+    def on_close():
+        cancelled["flag"] = True
+        dialog.destroy()
+
+    dialog.protocol("WM_DELETE_WINDOW", on_close)
+
+    # Блок 1: Введення API-ключа
+    tk.Label(
+        dialog,
+        text="1. Введіть свій Google Gemini API ключ:",
+        bg=BG_COLOR,
+        fg=TEXT_COLOR,
+        font=("Segoe UI", 10, "bold"),
+    ).pack(anchor="w", padx=20, pady=(15, 5))
+
+    api_frame = tk.Frame(dialog, bg=BG_COLOR)
+    api_frame.pack(fill="x", padx=20)
+
+    api_var = tk.StringVar(value=api_key)
+    api_entry = tk.Entry(
+        api_frame,
+        textvariable=api_var,
+        bg=BTN_BG,
+        fg="#FFFFFF",
+        insertbackground="#FFFFFF",
+        relief="flat",
+        font=("Segoe UI", 10),
+    )
+    api_entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+
+    def paste_api():
+        try:
+            api_var.set(dialog.clipboard_get().strip())
+        except Exception:
+            pass
+
+    tk.Button(
+        api_frame,
+        text="Вставити",
+        command=paste_api,
+        bg=BTN_BG,
+        fg=ACCENT_COLOR,
+        activebackground=BTN_HOVER,
+        activeforeground="#FFFFFF",
+        relief="flat",
+        font=("Segoe UI", 9, "bold"),
+        padx=10,
+        cursor="hand2",
+    ).pack(side="right", ipady=3)
+
+    # Блок 2: Вибір папки зі словниками
+    tk.Label(
+        dialog,
+        text="2. Папка, де знаходяться словники (.txt) та база навчання:",
+        bg=BG_COLOR,
+        fg=TEXT_COLOR,
+        font=("Segoe UI", 10, "bold"),
+    ).pack(anchor="w", padx=20, pady=(18, 5))
+
+    dir_frame = tk.Frame(dialog, bg=BG_COLOR)
+    dir_frame.pack(fill="x", padx=20)
+
+    default_dir = dict_dir if dict_dir else BASE_DIR
+    dir_var = tk.StringVar(value=default_dir)
+    dir_entry = tk.Entry(
+        dir_frame,
+        textvariable=dir_var,
+        bg=BTN_BG,
+        fg="#FFFFFF",
+        insertbackground="#FFFFFF",
+        relief="flat",
+        font=("Segoe UI", 10),
+    )
+    dir_entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+
+    def browse_folder():
+        chosen_dir = filedialog.askdirectory(title="Оберіть папку зі словниками Hot Virtual Keyboard")
+        if chosen_dir:
+            dir_var.set(os.path.normpath(chosen_dir))
+
+    tk.Button(
+        dir_frame,
+        text="Обрати папку...",
+        command=browse_folder,
+        bg=BTN_BG,
+        fg=ACCENT_COLOR,
+        activebackground=BTN_HOVER,
+        activeforeground="#FFFFFF",
+        relief="flat",
+        font=("Segoe UI", 9, "bold"),
+        padx=10,
+        cursor="hand2",
+    ).pack(side="right", ipady=3)
+
+    # Кнопка запуску
+    def on_save_and_start():
+        entered_api = api_var.get().strip()
+        entered_dir = dir_var.get().strip()
+
+        if not entered_dir:
+            messagebox.showwarning("Увага", "Вкажіть папку для словників!", parent=dialog)
+            return
+
+        if not os.path.exists(entered_dir):
+            try:
+                os.makedirs(entered_dir, exist_ok=True)
+            except Exception as e:
+                messagebox.showerror("Помилка", f"Не вдалося створити папку:\n{e}", parent=dialog)
+                return
+
+        new_cfg = dict(current_settings)
+        new_cfg["gemini_api_key"] = entered_api
+        new_cfg["dict_dir"] = entered_dir
+        save_config(new_cfg)
+        result.update(new_cfg)
+        dialog.destroy()
+
+    tk.Button(
+        dialog,
+        text="Зберегти та запустити панель",
+        command=on_save_and_start,
+        bg="#007ACC",
+        fg="#FFFFFF",
+        activebackground="#005A9E",
+        activeforeground="#FFFFFF",
+        relief="flat",
+        font=("Segoe UI", 10, "bold"),
+        cursor="hand2",
+    ).pack(pady=(25, 10), ipadx=20, ipady=6)
+
+    dialog.mainloop()
+
+    if cancelled["flag"] and not force_open:
+        sys.exit(0)
+    return result if result else current_settings
 
 
 class SmartPredictor:
-    def __init__(self):
+    def __init__(self, dict_dir):
+        self.dict_dir = dict_dir
+        self.db_path = os.path.join(dict_dir, "hvk_context_memory.db")
         self.words_freq = {}
         self._init_db()
 
     def _init_db(self):
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
         c.execute("CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER)")
         c.execute("SELECT word, freq FROM user_words")
@@ -74,13 +229,19 @@ class SmartPredictor:
             self.words_freq[w] = f
         conn.close()
 
-        if DICT_PATH and os.path.exists(DICT_PATH):
-            with open(DICT_PATH, "r", encoding="utf-8-sig", errors="ignore") as f:
-                lines = [line.strip() for line in f if line.strip()]
-            total = len(lines)
-            for idx, w in enumerate(lines):
-                if w not in self.words_freq:
-                    self.words_freq[w] = max(1, (total - idx) // 500)
+        # Підвантажуємо всі .txt словники з обраної папки
+        if self.dict_dir and os.path.isdir(self.dict_dir):
+            txt_files = glob.glob(os.path.join(self.dict_dir, "*.txt"))
+            for file_path in txt_files:
+                try:
+                    with open(file_path, "r", encoding="utf-8-sig", errors="ignore") as f:
+                        lines = [line.strip() for line in f if line.strip()]
+                    total = len(lines)
+                    for idx, w in enumerate(lines):
+                        if w not in self.words_freq:
+                            self.words_freq[w] = max(1, (total - idx) // 500)
+                except Exception:
+                    pass
 
     def learn_word(self, word):
         clean = re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", word)
@@ -90,7 +251,7 @@ class SmartPredictor:
         threading.Thread(target=self._save_to_db, args=(clean, self.words_freq[clean]), daemon=True).start()
 
     def _save_to_db(self, word, freq):
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
         c.execute(
             "INSERT INTO user_words (word, freq) VALUES (?, ?) ON CONFLICT(word) DO UPDATE SET freq = ?",
@@ -99,7 +260,7 @@ class SmartPredictor:
         conn.commit()
         conn.close()
 
-    def get_prefix_matches(self, prefix, limit=NUM_SUGGESTIONS):
+    def get_prefix_matches(self, prefix, limit=4):
         if not prefix:
             return []
         p_low = prefix.lower()
@@ -110,36 +271,6 @@ class SmartPredictor:
         ]
         matches.sort(key=lambda x: x[1], reverse=True)
         return [w.capitalize() if is_cap else w for w, _ in matches[:limit]]
-
-
-predictor = SmartPredictor()
-
-
-def fetch_ai_next_words(recent_words, req_id, callback):
-    if not recent_words or not GEMINI_API_KEY or "ВСТАВ" in GEMINI_API_KEY:
-        return
-    phrase = " ".join(recent_words[-10:])
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    prompt = (
-        f"Ти підказка слів на екранній клавіатурі. Користувач щойно написав: «{phrase}».\n"
-        f"Запропонуй рівно {NUM_SUGGESTIONS} найбільш імовірних НАСТУПНИХ слова, які логічно "
-        f"продовжать цю фразу (з правильним відмінком, родом та мовою тексту).\n"
-        f"Виведи ТІЛЬКИ {NUM_SUGGESTIONS} слів через кому, без лапок, крапок і пояснень."
-    )
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 40},
-    }
-    try:
-        resp = requests.post(url, json=payload, timeout=5)
-        if resp.status_code == 200:
-            raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            words = [re.sub(r"[^\w'-]", "", w.strip()) for w in raw.split(",")]
-            words = [w for w in words if w][:NUM_SUGGESTIONS]
-            if words:
-                callback(req_id, words)
-    except Exception:
-        pass
 
 
 def find_hvk_window():
@@ -171,7 +302,18 @@ def find_hvk_window():
 
 
 class HVKOverlayBar:
-    def __init__(self):
+    def __init__(self, settings, predictor):
+        self.settings = settings
+        self.predictor = predictor
+        self.bar_height = int(settings.get("bar_height", "38"))
+        self.num_suggestions = int(settings.get("num_suggestions", "4"))
+
+        self.context_words = []
+        self.current_prefix = ""
+        self.state_lock = threading.Lock()
+        self.ai_request_id = 0
+        self.kb_controller = keyboard.Controller()
+
         self.root = tk.Tk()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
@@ -187,7 +329,7 @@ class HVKOverlayBar:
         )
 
         self.buttons = []
-        for i in range(NUM_SUGGESTIONS):
+        for i in range(self.num_suggestions):
             btn = tk.Button(
                 self.root,
                 text="",
@@ -204,17 +346,42 @@ class HVKOverlayBar:
             btn.pack(side="left", fill="both", expand=True, padx=2, pady=3)
             self.buttons.append(btn)
 
-        self.current_suggestions = [""] * NUM_SUGGESTIONS
+        # Кнопка швидкого виклику налаштувань (шестірня) праворуч
+        self.settings_btn = tk.Button(
+            self.root,
+            text="⚙",
+            bg=BTN_BG,
+            fg="#AAAAAA",
+            activebackground=BTN_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            font=("Segoe UI", 11),
+            width=3,
+            cursor="hand2",
+            command=self.reopen_settings,
+        )
+        self.settings_btn.pack(side="right", fill="y", padx=(0, 2), pady=3)
+
+        self.current_suggestions = [""] * self.num_suggestions
         self.is_visible = False
         self._track_hvk_position()
+
+    def reopen_settings(self):
+        """Дозволяє змінити API або папку словників прямо під час роботи."""
+        self.root.withdraw()
+        self.is_visible = False
+        updated = show_setup_dialog(self.settings, force_open=True)
+        self.settings.update(updated)
+        self.predictor = SmartPredictor(self.settings.get("dict_dir", BASE_DIR))
 
     def _track_hvk_position(self):
         rect = find_hvk_window()
         if rect:
             left, top, right, _ = rect
             width = right - left
-            bar_y = max(0, top - BAR_HEIGHT)
-            self.root.geometry(f"{width}x{BAR_HEIGHT}+{left}+{bar_y}")
+            bar_y = max(0, top - self.bar_height)
+            self.root.geometry(f"{width}x{self.bar_height}+{left}+{bar_y}")
             if not self.is_visible:
                 self.root.deiconify()
                 self.is_visible = True
@@ -226,103 +393,125 @@ class HVKOverlayBar:
 
     def update_buttons(self, words, is_ai=False):
         color = ACCENT_COLOR if is_ai else TEXT_COLOR
-        for i in range(NUM_SUGGESTIONS):
+        for i in range(self.num_suggestions):
             word = words[i] if i < len(words) else ""
             self.current_suggestions[i] = word
             self.buttons[i].config(text=word, fg=color)
 
-    def on_ai_result(self, req_id, words):
-        with state_lock:
-            if req_id == ai_request_id and current_prefix == "":
-                self.root.after(0, lambda: self.update_buttons(words, is_ai=True))
+    def fetch_ai_next_words(self, recent_words, req_id):
+        api_key = self.settings.get("gemini_api_key", "").strip()
+        model = self.settings.get("gemini_model", "gemini-2.5-flash")
+        if not recent_words or not api_key:
+            return
+
+        phrase = " ".join(recent_words[-10:])
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        prompt = (
+            f"Ти підказка слів на екранній клавіатурі. Користувач щойно написав: «{phrase}».\n"
+            f"Запропонуй рівно {self.num_suggestions} найбільш імовірних НАСТУПНИХ слова, які логічно "
+            f"продовжать цю фразу (з правильним відмінком, родом та мовою тексту).\n"
+            f"Виведи ТІЛЬКИ {self.num_suggestions} слів через кому, без лапок, крапок і пояснень."
+        )
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 40},
+        }
+        try:
+            resp = requests.post(url, json=payload, timeout=5)
+            if resp.status_code == 200:
+                raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                words = [re.sub(r"[^\w'-]", "", w.strip()) for w in raw.split(",")]
+                words = [w for w in words if w][:self.num_suggestions]
+                if words:
+                    with self.state_lock:
+                        if req_id == self.ai_request_id and self.current_prefix == "":
+                            self.root.after(0, lambda: self.update_buttons(words, is_ai=True))
+        except Exception:
+            pass
 
     def on_suggestion_click(self, idx):
         chosen = self.current_suggestions[idx]
-        if not chosen:
+        if not chosen or chosen == "...":
             return
-        global current_prefix, ai_request_id
-        with state_lock:
-            chars_to_erase = len(current_prefix)
-            current_prefix = ""
-            context_words.append(chosen)
-            if len(context_words) > 15:
-                context_words.pop(0)
-            ai_request_id += 1
-            req_id = ai_request_id
-            recent_snapshot = list(context_words)
+        with self.state_lock:
+            chars_to_erase = len(self.current_prefix)
+            self.current_prefix = ""
+            self.context_words.append(chosen)
+            if len(self.context_words) > 15:
+                self.context_words.pop(0)
+            self.ai_request_id += 1
+            req_id = self.ai_request_id
+            recent_snapshot = list(self.context_words)
 
-        predictor.learn_word(chosen)
+        self.predictor.learn_word(chosen)
         for _ in range(chars_to_erase):
-            kb_controller.press(keyboard.Key.backspace)
-            kb_controller.release(keyboard.Key.backspace)
-        kb_controller.type(chosen + " ")
+            self.kb_controller.press(keyboard.Key.backspace)
+            self.kb_controller.release(keyboard.Key.backspace)
+        self.kb_controller.type(chosen + " ")
 
         self.update_buttons(["..."], is_ai=True)
         threading.Thread(
-            target=fetch_ai_next_words,
-            args=(recent_snapshot, req_id, self.on_ai_result),
+            target=self.fetch_ai_next_words,
+            args=(recent_snapshot, req_id),
             daemon=True,
         ).start()
 
-
-overlay = None
-
-
-def on_key_press(key):
-    global current_prefix, ai_request_id
-    try:
-        if hasattr(key, "char") and key.char is not None:
-            if key.char.isalnum() or key.char in ("'", "-", "’"):
-                with state_lock:
-                    current_prefix += key.char
-                    prefix_now = current_prefix
-                    ai_request_id += 1
-                matches = predictor.get_prefix_matches(prefix_now)
-                if overlay:
-                    overlay.root.after(0, lambda: overlay.update_buttons(matches, is_ai=False))
-            else:
-                _commit_current_word()
-        elif key in (keyboard.Key.space, keyboard.Key.enter, keyboard.Key.tab):
-            _commit_current_word()
-        elif key == keyboard.Key.backspace:
-            with state_lock:
-                if current_prefix:
-                    current_prefix = current_prefix[:-1]
-                    prefix_now = current_prefix
+    def on_key_press(self, key):
+        try:
+            if hasattr(key, "char") and key.char is not None:
+                if key.char.isalnum() or key.char in ("'", "-", "’"):
+                    with self.state_lock:
+                        self.current_prefix += key.char
+                        prefix_now = self.current_prefix
+                        self.ai_request_id += 1
+                    matches = self.predictor.get_prefix_matches(prefix_now, self.num_suggestions)
+                    self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
                 else:
-                    prefix_now = ""
-            matches = predictor.get_prefix_matches(prefix_now)
-            if overlay:
-                overlay.root.after(0, lambda: overlay.update_buttons(matches, is_ai=False))
-    except Exception:
-        pass
+                    self._commit_current_word()
+            elif key in (keyboard.Key.space, keyboard.Key.enter, keyboard.Key.tab):
+                self._commit_current_word()
+            elif key == keyboard.Key.backspace:
+                with self.state_lock:
+                    if self.current_prefix:
+                        self.current_prefix = self.current_prefix[:-1]
+                        prefix_now = self.current_prefix
+                    else:
+                        prefix_now = ""
+                matches = self.predictor.get_prefix_matches(prefix_now, self.num_suggestions)
+                self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
+        except Exception:
+            pass
 
+    def _commit_current_word(self):
+        with self.state_lock:
+            finished = self.current_prefix
+            self.current_prefix = ""
+            if finished:
+                self.context_words.append(finished)
+                if len(self.context_words) > 15:
+                    self.context_words.pop(0)
+            self.ai_request_id += 1
+            req_id = self.ai_request_id
+            recent_snapshot = list(self.context_words)
 
-def _commit_current_word():
-    global current_prefix, ai_request_id
-    with state_lock:
-        finished = current_prefix
-        current_prefix = ""
         if finished:
-            context_words.append(finished)
-            if len(context_words) > 15:
-                context_words.pop(0)
-        ai_request_id += 1
-        req_id = ai_request_id
-        recent_snapshot = list(context_words)
-
-    if finished:
-        predictor.learn_word(finished)
-    if recent_snapshot and overlay:
-        threading.Thread(
-            target=fetch_ai_next_words,
-            args=(recent_snapshot, req_id, overlay.on_ai_result),
-            daemon=True,
-        ).start()
+            self.predictor.learn_word(finished)
+        if recent_snapshot:
+            threading.Thread(
+                target=self.fetch_ai_next_words,
+                args=(recent_snapshot, req_id),
+                daemon=True,
+            ).start()
 
 
 if __name__ == "__main__":
-    overlay = HVKOverlayBar()
-    listener = keyboard.Listener(on_press=on_key_press)
+    cfg = load_config()
+    cfg = show_setup_dialog(cfg)
+
+    predictor = SmartPredictor(cfg.get("dict_dir", BASE_DIR))
+    overlay = HVKOverlayBar(cfg, predictor)
+
+    listener = keyboard.Listener(on_press=overlay.on_key_press)
     listener.start()
+
     overlay.root.mainloop()
