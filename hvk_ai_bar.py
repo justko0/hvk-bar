@@ -1,5 +1,6 @@
 import configparser
 import ctypes
+from ctypes import wintypes
 import os
 import re
 import sqlite3
@@ -13,7 +14,6 @@ import win32clipboard
 import win32con
 import win32gui
 import win32process
-from pynput import keyboard
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -25,9 +25,33 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
 BG_COLOR = "#1E1E1E"
 BTN_BG = "#2D2D30"
 BTN_HOVER = "#3E3E42"
+CLOSE_HOVER = "#C42B1C"
 TEXT_COLOR = "#F3F3F3"
 ACCENT_COLOR = "#4FC3F7"
 HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
+
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+VK_PACKET = 0xE7
+VK_BACK = 0x08
+VK_RETURN = 0x0D
+VK_SPACE = 0x20
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
+    ]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, ctypes.POINTER(KBDLLHOOKSTRUCT)
+)
 
 
 def get_active_language():
@@ -345,7 +369,7 @@ class SmartPredictor:
         total = len(lines)
         for idx, raw_line in enumerate(lines):
             word = raw_line.split("\t")[0].strip()
-            if not word or len(word) < 2:
+            if not word or len(word) < 2 or word.isdigit():
                 continue
             lang = forced_lang if forced_lang else self._detect_word_lang(word)
             if word not in self.words_freq[lang]:
@@ -388,12 +412,13 @@ class SmartPredictor:
         conn.commit()
         conn.close()
 
-    def get_prefix_matches(self, prefix, lang, limit=4):
+    def get_prefix_matches(self, prefix, lang=None, limit=4):
         if not prefix:
             return []
+        detected_lang = lang if lang else self._detect_word_lang(prefix)
         p_low = prefix.lower()
         is_cap = prefix[0].isupper()
-        target_dict = self.words_freq.get(lang, {})
+        target_dict = self.words_freq.get(detected_lang, {})
 
         matches = [
             (w, f) for w, f in target_dict.items()
@@ -443,6 +468,8 @@ class HVKOverlayBar:
         self.current_lang = get_active_language()
         self.state_lock = threading.Lock()
         self.ai_request_id = 0
+        self.hook_id = None
+        self._hook_proc = None
 
         self.root = tk.Tk()
         self.root.overrideredirect(True)
@@ -486,6 +513,24 @@ class HVKOverlayBar:
             btn.pack(side="left", fill="both", expand=True, padx=2, pady=3)
             self.buttons.append(btn)
 
+        self.close_btn = tk.Button(
+            self.root,
+            text="✕",
+            bg=BTN_BG,
+            fg="#AAAAAA",
+            activebackground=CLOSE_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            font=("Segoe UI", 10, "bold"),
+            width=3,
+            cursor="hand2",
+            command=self.exit_app,
+        )
+        self.close_btn.pack(side="right", fill="y", padx=(2, 2), pady=3)
+        self.close_btn.bind("<Enter>", lambda _: self.close_btn.config(bg=CLOSE_HOVER, fg="#FFFFFF"))
+        self.close_btn.bind("<Leave>", lambda _: self.close_btn.config(bg=BTN_BG, fg="#AAAAAA"))
+
         self.settings_btn = tk.Button(
             self.root,
             text="⚙",
@@ -500,11 +545,24 @@ class HVKOverlayBar:
             cursor="hand2",
             command=self.reopen_settings,
         )
-        self.settings_btn.pack(side="right", fill="y", padx=(0, 2), pady=3)
+        self.settings_btn.pack(side="right", fill="y", padx=(0, 0), pady=3)
 
         self.current_suggestions = [""] * self.num_suggestions
         self.is_visible = False
         self._track_hvk_position()
+
+    def exit_app(self):
+        if self.hook_id:
+            try:
+                ctypes.windll.user32.UnhookWindowsHookEx(self.hook_id)
+            except Exception:
+                pass
+            self.hook_id = None
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        os._exit(0)
 
     def reopen_settings(self):
         self.root.withdraw()
@@ -580,7 +638,7 @@ class HVKOverlayBar:
         chosen = self.current_suggestions[idx]
         if not chosen or chosen == "...":
             return
-        lang = get_active_language()
+        lang = self.predictor._detect_word_lang(chosen)
         with self.state_lock:
             chars_to_erase = len(self.current_prefix)
             self.current_prefix = ""
@@ -601,23 +659,30 @@ class HVKOverlayBar:
             daemon=True,
         ).start()
 
-    def on_key_press(self, key):
-        lang = get_active_language()
-        try:
-            if hasattr(key, "char") and key.char and re.match(r"[а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", key.char):
-                with self.state_lock:
-                    self.current_prefix += key.char
-                    prefix_snapshot = self.current_prefix
-                    self.ai_request_id += 1
-                matches = self.predictor.get_prefix_matches(
-                    prefix_snapshot, lang, limit=self.num_suggestions
-                )
-                self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
-                return
-        except Exception:
-            pass
+    @staticmethod
+    def _vk_to_unicode_char(vk_code, scan_code):
+        if vk_code == VK_PACKET:
+            return chr(scan_code)
 
-        if key == keyboard.Key.backspace:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        thread_id = user32.GetWindowThreadProcessId(hwnd, None)
+        hkl = user32.GetKeyboardLayout(thread_id)
+
+        key_state = (ctypes.c_ubyte * 256)()
+        if user32.GetKeyState(0x10) & 0x8000:
+            key_state[0x10] = 0x80
+        if user32.GetKeyState(0x14) & 0x0001:
+            key_state[0x14] = 0x01
+
+        buf = ctypes.create_unicode_buffer(8)
+        res = user32.ToUnicodeEx(vk_code, scan_code, key_state, buf, len(buf), 0, hkl)
+        if res == 1:
+            return buf.value[0]
+        return ""
+
+    def _process_key_event(self, vk_code, scan_code):
+        if vk_code == VK_BACK:
             with self.state_lock:
                 if self.current_prefix:
                     self.current_prefix = self.current_prefix[:-1]
@@ -626,13 +691,14 @@ class HVKOverlayBar:
                     prefix_snapshot = ""
             if prefix_snapshot:
                 matches = self.predictor.get_prefix_matches(
-                    prefix_snapshot, lang, limit=self.num_suggestions
+                    prefix_snapshot, limit=self.num_suggestions
                 )
                 self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
             else:
                 self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+            return
 
-        elif key in (keyboard.Key.space, keyboard.Key.enter):
+        if vk_code in (VK_SPACE, VK_RETURN):
             with self.state_lock:
                 finished_word = self.current_prefix.strip()
                 self.current_prefix = ""
@@ -648,6 +714,7 @@ class HVKOverlayBar:
                 self.predictor.learn_word(finished_word)
 
             if recent_snapshot:
+                lang = self.predictor._detect_word_lang(recent_snapshot[-1])
                 self.root.after(0, lambda: self.update_buttons(["..."], is_ai=True))
                 threading.Thread(
                     target=self.fetch_ai_next_words,
@@ -656,11 +723,41 @@ class HVKOverlayBar:
                 ).start()
             else:
                 self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+            return
+
+        ch = self._vk_to_unicode_char(vk_code, scan_code)
+        if ch and re.match(r"[а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", ch):
+            with self.state_lock:
+                self.current_prefix += ch
+                prefix_snapshot = self.current_prefix
+                self.ai_request_id += 1
+            matches = self.predictor.get_prefix_matches(
+                prefix_snapshot, limit=self.num_suggestions
+            )
+            self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
+
+    def _start_keyboard_hook(self):
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        def low_level_handler(n_code, w_param, l_param):
+            if n_code >= 0 and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                info = l_param.contents
+                self._process_key_event(info.vkCode, info.scanCode)
+            return user32.CallNextHookEx(self.hook_id, n_code, w_param, l_param)
+
+        self._hook_proc = HOOKPROC(low_level_handler)
+        h_mod = kernel32.GetModuleHandleW(None)
+        self.hook_id = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hook_proc, h_mod, 0)
+
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
 
     def run(self):
-        listener = keyboard.Listener(on_press=self.on_key_press)
-        listener.daemon = True
-        listener.start()
+        hook_thread = threading.Thread(target=self._start_keyboard_hook, daemon=True)
+        hook_thread.start()
         self.root.mainloop()
 
 
