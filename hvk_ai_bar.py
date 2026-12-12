@@ -40,49 +40,49 @@ VESUM_URL = (
     "dict_uk/master/data/dict/base.lst"
 )
 
-UK_WORD_RE = re.compile(r"^[†-Ô?ıÛ?][†-Ô?ıÛ?'-]{1,34}$")
-BAD_CHARS_RE = re.compile(r"[ÎÌÍÒõùö0-9]")
+UK_WORD_RE = re.compile(r"^[–∞-—è—ñ—ó—î“ë][–∞-—è—ñ—ó—î“ë'-]{1,34}$")
+BAD_CHARS_RE = re.compile(r"[—ã—ç—ä—ë–´–≠–™–Å0-9]")
 
 STARTER_PHRASES = [
-    "Ø‡®¢?‚ Ô™ ·Ø‡†¢®",
-    "Ø‡®¢?‚ Ô™ ‚®",
-    "Ø‡®¢?‚ ÈÆ ‡Æ°®Ë",
-    "Ø‡®¢?‚ §‡„¶• Ô™ ·Ø‡†¢®",
-    "Ø‡®¢?‚ Ø?§™†¶® °„§Ï ´†·™†",
-    "§Æ°‡Æ£Æ ‡†≠™„ Ô™ ·Ø†´Æ·Ô",
-    "§Æ°‡Æ£Æ ‡†≠™„ £†‡≠Æ£Æ §≠Ô",
-    "§Æ°‡®© §•≠Ï Ø?§™†¶?‚Ï °„§Ï ´†·™†",
-    "§Æ°‡®© ¢•Á?‡ Ô™ Ø‡Æ©ËÆ¢ §•≠Ï",
-    "§Ô™„Ó ¢•´®™• ß† §ÆØÆ¨Æ£„",
-    "§Ô™„Ó ß† Ë¢®§™„ ¢?§ØÆ¢?§Ï",
-    "§Ô™„Ó ¢·• §Æ°‡•",
-    "°„§Ï ´†·™† ß¢•‡‚†©·Ô Ô™ÈÆ ÈÆ",
-    "Ô™ ·Ø‡†¢® ÈÆ ≠Æ¢Æ£Æ",
-    "¢·• §Æ°‡• † „ ‚•°•",
-    "¢·• ≠Æ‡¨†´Ï≠Æ Ø‡†ÊÓÓ ØÆ‚‡ÆÂ„",
-    "ÈÆ ‡Æ°®Ë ·ÏÆ£Æ§≠? ¢¢•Á•‡?",
-    "Ô™? Ø´†≠® ≠† ·ÏÆ£Æ§≠?",
-    "™Æ´® °„§•Ë ¢§Æ¨†",
-    "§• ‚® ß†‡†ß ß≠†ÂÆ§®Ë·Ô",
-    "Ô ß†‡†ß ß†©≠Ô‚®© Ø•‡•§ß¢Æ≠Ó Ø?ß≠?Ë•",
-    "¢®°†Á ß†‡†ß ≠• ¨Æ¶„ £Æ¢Æ‡®‚®",
-    "≠†Ø®Ë® ¨•≠? ™Æ´® ß¢?´Ï≠®Ë·Ô",
-    "§Æ¨Æ¢®´®·Ô ‚Æ§? §Æ ß„·‚‡?Á?",
-    "§Æ°‡• Ô ‚•°• ß‡Æß„¨?¢",
-    "ß£Æ§•≠ ß ‚Æ°ÆÓ ØÆ¢≠?·‚Ó",
-    "≠•¨†Û Ø‡Æ°´•¨ ß†‡†ß ß‡Æ°´Ó",
-    "·•™„≠§„ ß†‡†ß ØÆ§®¢´Ó·Ô",
-    "Â¢®´®≠„ ß†‡†ß Ø•‡•¢?‡Ó ?≠‰Æ‡¨†Ê?Ó",
-    "≠† ¶†´Ï ß†‡†ß ≠• ¢®©§•",
-    "¨Æ¶´®¢Æ ‚‡ÆÂ® Ø?ß≠?Ë•",
-    "Ø?§™†¶® °„§Ï ´†·™† ·™?´Ï™® ™ÆË‚„Û",
-    "·™®≠Ï °„§Ï ´†·™† ØÆ·®´†≠≠Ô",
-    "≠†§?Ë´® ¨•≠? ≠Æ¨•‡ ‚•´•‰Æ≠„",
-    "Ô ¢¶• ≠† ¨?·Ê?",
-    "°„§„ Á•‡•ß §•·Ô‚Ï Â¢®´®≠",
-    "‚‡ÆÂ® ß†Ø?ß≠Ó·Ô ¢®°†Á",
-    "≠† §Æ°‡†≠?Á ·Æ´Æ§™®Â ·≠?¢",
-    "§Æ ß†¢‚‡† £†‡≠Æ£Æ ¢•ÁÆ‡†",
+    "–ø—Ä–∏–≤—ñ—Ç —è–∫ —Å–ø—Ä–∞–≤–∏",
+    "–ø—Ä–∏–≤—ñ—Ç —è–∫ —Ç–∏",
+    "–ø—Ä–∏–≤—ñ—Ç —â–æ —Ä–æ–±–∏—à",
+    "–ø—Ä–∏–≤—ñ—Ç –¥—Ä—É–∂–µ —è–∫ —Å–ø—Ä–∞–≤–∏",
+    "–ø—Ä–∏–≤—ñ—Ç –ø—ñ–¥–∫–∞–∂–∏ –±—É–¥—å –ª–∞—Å–∫–∞",
+    "–¥–æ–±—Ä–æ–≥–æ —Ä–∞–Ω–∫—É —è–∫ —Å–ø–∞–ª–æ—Å—è",
+    "–¥–æ–±—Ä–æ–≥–æ —Ä–∞–Ω–∫—É –≥–∞—Ä–Ω–æ–≥–æ –¥–Ω—è",
+    "–¥–æ–±—Ä–∏–π –¥–µ–Ω—å –ø—ñ–¥–∫–∞–∂—ñ—Ç—å –±—É–¥—å –ª–∞—Å–∫–∞",
+    "–¥–æ–±—Ä–∏–π –≤–µ—á—ñ—Ä —è–∫ –ø—Ä–æ–π—à–æ–≤ –¥–µ–Ω—å",
+    "–¥—è–∫—É—é –≤–µ–ª–∏–∫–µ –∑–∞ –¥–æ–ø–æ–º–æ–≥—É",
+    "–¥—è–∫—É—é –∑–∞ —à–≤–∏–¥–∫—É –≤—ñ–¥–ø–æ–≤—ñ–¥—å",
+    "–¥—è–∫—É—é –≤—Å–µ –¥–æ–±—Ä–µ",
+    "–±—É–¥—å –ª–∞—Å–∫–∞ –∑–≤–µ—Ä—Ç–∞–π—Å—è —è–∫—â–æ —â–æ",
+    "—è–∫ —Å–ø—Ä–∞–≤–∏ —â–æ –Ω–æ–≤–æ–≥–æ",
+    "–≤—Å–µ –¥–æ–±—Ä–µ –∞ —É —Ç–µ–±–µ",
+    "–≤—Å–µ –Ω–æ—Ä–º–∞–ª—å–Ω–æ –ø—Ä–∞—Ü—é—é –ø–æ—Ç—Ä–æ—Ö—É",
+    "—â–æ —Ä–æ–±–∏—à —Å—å–æ–≥–æ–¥–Ω—ñ –≤–≤–µ—á–µ—Ä—ñ",
+    "—è–∫—ñ –ø–ª–∞–Ω–∏ –Ω–∞ —Å—å–æ–≥–æ–¥–Ω—ñ",
+    "–∫–æ–ª–∏ –±—É–¥–µ—à –≤–¥–æ–º–∞",
+    "–¥–µ —Ç–∏ –∑–∞—Ä–∞–∑ –∑–Ω–∞—Ö–æ–¥–∏—à—Å—è",
+    "—è –∑–∞—Ä–∞–∑ –∑–∞–π–Ω—è—Ç–∏–π –ø–µ—Ä–µ–¥–∑–≤–æ–Ω—é –ø—ñ–∑–Ω—ñ—à–µ",
+    "–≤–∏–±–∞—á –∑–∞—Ä–∞–∑ –Ω–µ –º–æ–∂—É –≥–æ–≤–æ—Ä–∏—Ç–∏",
+    "–Ω–∞–ø–∏—à–∏ –º–µ–Ω—ñ –∫–æ–ª–∏ –∑–≤—ñ–ª—å–Ω–∏—à—Å—è",
+    "–¥–æ–º–æ–≤–∏–ª–∏—Å—è —Ç–æ–¥—ñ –¥–æ –∑—É—Å—Ç—Ä—ñ—á—ñ",
+    "–¥–æ–±—Ä–µ —è —Ç–µ–±–µ –∑—Ä–æ–∑—É–º—ñ–≤",
+    "–∑–≥–æ–¥–µ–Ω –∑ —Ç–æ–±–æ—é –ø–æ–≤–Ω—ñ—Å—Ç—é",
+    "–Ω–µ–º–∞—î –ø—Ä–æ–±–ª–µ–º –∑–∞—Ä–∞–∑ –∑—Ä–æ–±–ª—é",
+    "—Å–µ–∫—É–Ω–¥—É –∑–∞—Ä–∞–∑ –ø–æ–¥–∏–≤–ª—é—Å—è",
+    "—Ö–≤–∏–ª–∏–Ω—É –∑–∞—Ä–∞–∑ –ø–µ—Ä–µ–≤—ñ—Ä—é —ñ–Ω—Ñ–æ—Ä–º–∞—Ü—ñ—é",
+    "–Ω–∞ –∂–∞–ª—å –∑–∞—Ä–∞–∑ –Ω–µ –≤–∏–π–¥–µ",
+    "–º–æ–∂–ª–∏–≤–æ —Ç—Ä–æ—Ö–∏ –ø—ñ–∑–Ω—ñ—à–µ",
+    "–ø—ñ–¥–∫–∞–∂–∏ –±—É–¥—å –ª–∞—Å–∫–∞ —Å–∫—ñ–ª—å–∫–∏ –∫–æ—à—Ç—É—î",
+    "—Å–∫–∏–Ω—å –±—É–¥—å –ª–∞—Å–∫–∞ –ø–æ—Å–∏–ª–∞–Ω–Ω—è",
+    "–Ω–∞–¥—ñ—à–ª–∏ –º–µ–Ω—ñ –Ω–æ–º–µ—Ä —Ç–µ–ª–µ—Ñ–æ–Ω—É",
+    "—è –≤–∂–µ –Ω–∞ –º—ñ—Å—Ü—ñ",
+    "–±—É–¥—É —á–µ—Ä–µ–∑ –¥–µ—Å—è—Ç—å —Ö–≤–∏–ª–∏–Ω",
+    "—Ç—Ä–æ—Ö–∏ –∑–∞–ø—ñ–∑–Ω—é—Å—è –≤–∏–±–∞—á",
+    "–Ω–∞ –¥–æ–±—Ä–∞–Ω—ñ—á —Å–æ–ª–æ–¥–∫–∏—Ö —Å–Ω—ñ–≤",
+    "–¥–æ –∑–∞–≤—Ç—Ä–∞ –≥–∞—Ä–Ω–æ–≥–æ –≤–µ—á–æ—Ä–∞",
 ]
 
 INPUT_KEYBOARD = 1
@@ -209,7 +209,7 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
 
     vesum_valid = set()
     if progress_cb:
-        progress_cb("á†¢†≠‚†¶•≠≠Ô ·´Æ¢≠®™† ÇÖëìå...")
+        progress_cb("–ó–∞–≤–∞–Ω—Ç–∞–∂–µ–Ω–Ω—è —Å–ª–æ–≤–Ω–∏–∫–∞ –í–ï–°–£–ú...")
     try:
         resp_v = requests.get(VESUM_URL, timeout=25)
         if resp_v.status_code == 200:
@@ -225,14 +225,14 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
 
     word_scores = {}
     if progress_cb:
-        progress_cb("á†¢†≠‚†¶•≠≠Ô Á†·‚Æ‚≠Æ£Æ ·´Æ¢≠®™†...")
+        progress_cb("–ó–∞–≤–∞–Ω—Ç–∞–∂–µ–Ω–Ω—è —á–∞—Å—Ç–æ—Ç–Ω–æ–≥–æ —Å–ª–æ–≤–Ω–∏–∫–∞...")
     resp_f = requests.get(FREQ_URL, timeout=25)
     resp_f.raise_for_status()
     for line in resp_f.text.splitlines():
         parts = line.strip().split()
         if len(parts) < 2:
             continue
-        word = parts[0].lower().replace("'", "'")
+        word = parts[0].lower().replace("‚Äô", "'")
         if BAD_CHARS_RE.search(word) or not UK_WORD_RE.match(word):
             continue
         try:
@@ -263,7 +263,7 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
             word_scores[w] = 4
 
     if progress_cb:
-        progress_cb("îÆ‡¨„¢†≠≠Ô °†ß® ™Æ≠‚•™·‚„...")
+        progress_cb("–§–æ—Ä–º—É–≤–∞–Ω–Ω—è –±–∞–∑–∏ –∫–æ–Ω—Ç–µ–∫—Å—Ç—É...")
 
     conn = sqlite3.connect(db_path)
     c = conn.cursor()
@@ -289,7 +289,7 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
     )
 
     for phrase in STARTER_PHRASES:
-        tokens = re.findall(r"[†-Ô?ıÛ?'-]{2,35}", phrase.lower())
+        tokens = re.findall(r"[–∞-—è—ñ—ó—î“ë'-]{2,35}", phrase.lower())
         for i, w in enumerate(tokens):
             c.execute(
                 "INSERT INTO user_words (word, freq) VALUES (?, 300) "
@@ -362,7 +362,7 @@ def show_setup_dialog(current_settings, force_open=False):
         return current_settings
 
     dialog = tk.Tk()
-    dialog.title("ç†´†Ë‚„¢†≠≠Ô HVK AI Bar")
+    dialog.title("–ù–∞–ª–∞—à—Ç—É–≤–∞–Ω–Ω—è HVK AI Bar")
     dialog.geometry("560x390")
     dialog.resizable(False, False)
     dialog.configure(bg=BG_COLOR)
@@ -384,7 +384,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     tk.Label(
         dialog,
-        text="1. Google Gemini API ™´ÓÁ:",
+        text="1. Google Gemini API –∫–ª—é—á:",
         bg=BG_COLOR,
         fg=TEXT_COLOR,
         font=("Segoe UI", 10, "bold"),
@@ -412,7 +412,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     tk.Button(
         api_frame,
-        text="Ç·‚†¢®‚®",
+        text="–í—Å—Ç–∞–≤–∏—Ç–∏",
         command=paste_api,
         bg=BTN_BG,
         fg=ACCENT_COLOR,
@@ -426,7 +426,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     tk.Label(
         dialog,
-        text="2. ì™‡†ı≠·Ï™®© ·´Æ¢≠®™ (ua.dic):",
+        text="2. –£–∫—Ä–∞—ó–Ω—Å—å–∫–∏–π —Å–ª–æ–≤–Ω–∏–∫ (ua.dic):",
         bg=BG_COLOR,
         fg=TEXT_COLOR,
         font=("Segoe UI", 10, "bold"),
@@ -448,8 +448,8 @@ def show_setup_dialog(current_settings, force_open=False):
 
     def browse_ua():
         file_path = filedialog.askopenfilename(
-            title="é°•‡?‚Ï „™‡†ı≠·Ï™®© ·´Æ¢≠®™",
-            filetypes=[("ë´Æ¢≠®™® HVK", "*.dic;*.txt"), ("ì·? ‰†©´®", "*.*")],
+            title="–û–±–µ—Ä—ñ—Ç—å —É–∫—Ä–∞—ó–Ω—Å—å–∫–∏–π —Å–ª–æ–≤–Ω–∏–∫",
+            filetypes=[("–°–ª–æ–≤–Ω–∏–∫–∏ HVK", "*.dic;*.txt"), ("–£—Å—ñ —Ñ–∞–π–ª–∏", "*.*")],
         )
         if file_path:
             norm_path = os.path.normpath(file_path)
@@ -463,7 +463,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     tk.Button(
         ua_frame,
-        text="é°‡†‚® ‰†©´...",
+        text="–û–±—Ä–∞—Ç–∏ —Ñ–∞–π–ª...",
         command=browse_ua,
         bg=BTN_BG,
         fg=ACCENT_COLOR,
@@ -477,7 +477,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     tk.Label(
         dialog,
-        text="3. Ä≠£´?©·Ï™®© ·´Æ¢≠®™ (en.dic):",
+        text="3. –ê–Ω–≥–ª—ñ–π—Å—å–∫–∏–π —Å–ª–æ–≤–Ω–∏–∫ (en.dic):",
         bg=BG_COLOR,
         fg=TEXT_COLOR,
         font=("Segoe UI", 10, "bold"),
@@ -499,15 +499,15 @@ def show_setup_dialog(current_settings, force_open=False):
 
     def browse_en():
         file_path = filedialog.askopenfilename(
-            title="é°•‡?‚Ï †≠£´?©·Ï™®© ·´Æ¢≠®™",
-            filetypes=[("ë´Æ¢≠®™® HVK", "*.dic;*.txt"), ("ì·? ‰†©´®", "*.*")],
+            title="–û–±–µ—Ä—ñ—Ç—å –∞–Ω–≥–ª—ñ–π—Å—å–∫–∏–π —Å–ª–æ–≤–Ω–∏–∫",
+            filetypes=[("–°–ª–æ–≤–Ω–∏–∫–∏ HVK", "*.dic;*.txt"), ("–£—Å—ñ —Ñ–∞–π–ª–∏", "*.*")],
         )
         if file_path:
             en_var.set(os.path.normpath(file_path))
 
     tk.Button(
         en_frame,
-        text="é°‡†‚® ‰†©´...",
+        text="–û–±—Ä–∞—Ç–∏ —Ñ–∞–π–ª...",
         command=browse_en,
         bg=BTN_BG,
         fg=ACCENT_COLOR,
@@ -549,14 +549,14 @@ def show_setup_dialog(current_settings, force_open=False):
 
                 def on_done():
                     ua_var.set(dic_path)
-                    status_var.set(f"ÉÆ‚Æ¢Æ! á†¢†≠‚†¶•≠Æ {count} ·´?¢.")
+                    status_var.set(f"–ì–æ—Ç–æ–≤–æ! –ó–∞–≤–∞–Ω—Ç–∞–∂–µ–Ω–æ {count} —Å–ª—ñ–≤.")
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
                 dialog.after(0, on_done)
             except Exception as err:
                 def on_err():
-                    status_var.set(f"èÆ¨®´™†: {err}")
+                    status_var.set(f"–ü–æ–º–∏–ª–∫–∞: {err}")
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
@@ -569,7 +569,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     dl_btn = tk.Button(
         btn_row,
-        text="á†¢†≠‚†¶®‚® ≠†©™‡†È®© UA ·´Æ¢≠®™ + °†ß„",
+        text="–ó–∞–≤–∞–Ω—Ç–∞–∂–∏—Ç–∏ –Ω–∞–π–∫—Ä–∞—â–∏–π UA —Å–ª–æ–≤–Ω–∏–∫ + –±–∞–∑—É",
         command=on_download_best,
         bg=BTN_BG,
         fg=ACCENT_COLOR,
@@ -588,8 +588,8 @@ def show_setup_dialog(current_settings, force_open=False):
 
         if not entered_ua and not entered_en:
             messagebox.showwarning(
-                "ì¢†£†",
-                "é°•‡?‚Ï ÂÆÁ† ° Æ§®≠ ·´Æ¢≠®™!",
+                "–£–≤–∞–≥–∞",
+                "–û–±–µ—Ä—ñ—Ç—å —Ö–æ—á–∞ –± –æ–¥–∏–Ω —Å–ª–æ–≤–Ω–∏–∫!",
                 parent=dialog,
             )
             return
@@ -605,7 +605,7 @@ def show_setup_dialog(current_settings, force_open=False):
 
     save_btn = tk.Button(
         btn_row,
-        text="á°•‡•£‚® ‚† ß†Ø„·‚®‚®",
+        text="–ó–±–µ—Ä–µ–≥—Ç–∏ —Ç–∞ –∑–∞–ø—É—Å—Ç–∏—Ç–∏",
         command=on_save_and_start,
         bg="#007ACC",
         fg="#FFFFFF",
@@ -644,11 +644,11 @@ class SwiftPredictor:
 
     @staticmethod
     def _detect_word_lang(word):
-        return "uk" if re.search(r"[†-ÔÄ-ü??ıÙÛÚ??]", word) else "en"
+        return "uk" if re.search(r"[–∞-—è–ê-–Ø—ñ–Ü—ó–á—î–Ñ“ë“ê]", word) else "en"
 
     @staticmethod
     def _clean_token(word):
-        return re.sub(r"[^†-ÔÄ-ü??ıÙÛÚ??a-zA-Z'-]", "", word).lower()
+        return re.sub(r"[^–∞-—è–ê-–Ø—ñ–Ü—ó–á—î–Ñ“ë“êa-zA-Z'-]", "", word).lower()
 
     def _add_word_to_memory(self, word, freq):
         lang = self._detect_word_lang(word)
@@ -689,4 +689,714 @@ class SwiftPredictor:
 
         custom_dic = os.path.join(storage_dir, "custom.dic")
         if os.path.isfile(custom_dic):
-            self._read_dic_file(
+            self._read_dic_file(custom_dic, forced_lang=None, base_boost=50)
+
+        conn = sqlite3.connect(self.db_path)
+        c = conn.cursor()
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS user_words "
+            "(word TEXT PRIMARY KEY, freq INTEGER)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS word_pairs "
+            "(prev_word TEXT, next_word TEXT, freq INTEGER, "
+            "PRIMARY KEY (prev_word, next_word))"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS word_trigrams "
+            "(w1 TEXT, w2 TEXT, w3 TEXT, freq INTEGER, "
+            "PRIMARY KEY (w1, w2, w3))"
+        )
+        c.execute("SELECT word, freq FROM user_words")
+        for w, f in c.fetchall():
+            if w and len(w) >= 2:
+                self._add_word_to_memory(w, f)
+
+        c.execute("SELECT prev_word, next_word, freq FROM word_pairs")
+        for pw, nw, f in c.fetchall():
+            if pw and nw:
+                self.bigrams.setdefault(pw.lower(), {})[nw.lower()] = f
+
+        c.execute("SELECT w1, w2, w3, freq FROM word_trigrams")
+        for w1, w2, w3, f in c.fetchall():
+            if w1 and w2 and w3:
+                self.trigrams.setdefault((w1.lower(), w2.lower()), {})[
+                    w3.lower()
+                ] = f
+        conn.close()
+
+    def learn_sequence(self, word, prev_word=None, prev_prev_word=None):
+        w_low = self._clean_token(word)
+        if len(w_low) < 2 or len(w_low) > 35:
+            return
+        lang = self._detect_word_lang(w_low)
+        cur = self.words_freq[lang].get(w_low)
+        current_freq = cur[1] if cur else 10
+        new_freq = current_freq + 80
+        self._add_word_to_memory(w_low, new_freq)
+
+        pair_to_save = None
+        trigram_to_save = None
+
+        p1 = self._clean_token(prev_word) if prev_word else ""
+        p2 = self._clean_token(prev_prev_word) if prev_prev_word else ""
+
+        if len(p1) >= 2 and p1 != w_low:
+            pair_dict = self.bigrams.setdefault(p1, {})
+            pair_freq = pair_dict.get(w_low, 0) + 2
+            pair_dict[w_low] = pair_freq
+            pair_to_save = (p1, w_low, pair_freq)
+
+        if len(p2) >= 2 and len(p1) >= 2 and not (p2 == p1 == w_low):
+            tri_dict = self.trigrams.setdefault((p2, p1), {})
+            tri_freq = tri_dict.get(w_low, 0) + 3
+            tri_dict[w_low] = tri_freq
+            trigram_to_save = (p2, p1, w_low, tri_freq)
+
+        threading.Thread(
+            target=self._save_to_db,
+            args=(w_low, new_freq, pair_to_save, trigram_to_save),
+            daemon=True,
+        ).start()
+
+    def _save_to_db(self, word, freq, pair_to_save=None, trigram_to_save=None):
+        conn = sqlite3.connect(self.db_path)
+        c = conn.cursor()
+        c.execute(
+            "INSERT INTO user_words (word, freq) VALUES (?, ?) "
+            "ON CONFLICT(word) DO UPDATE SET freq = ?",
+            (word, freq, freq),
+        )
+        if pair_to_save:
+            pw, nw, pf = pair_to_save
+            c.execute(
+                "INSERT INTO word_pairs "
+                "(prev_word, next_word, freq) VALUES (?, ?, ?) "
+                "ON CONFLICT(prev_word, next_word) "
+                "DO UPDATE SET freq = ?",
+                (pw, nw, pf, pf),
+            )
+        if trigram_to_save:
+            w1, w2, w3, tf = trigram_to_save
+            c.execute(
+                "INSERT INTO word_trigrams "
+                "(w1, w2, w3, freq) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(w1, w2, w3) DO UPDATE SET freq = ?",
+                (w1, w2, w3, tf, tf),
+            )
+        conn.commit()
+        conn.close()
+
+    def get_swift_next_predictions(self, context_words, limit=3):
+        if not context_words:
+            return []
+
+        results = []
+        seen = set()
+
+        w_last = self._clean_token(context_words[-1])
+        w_prev = (
+            self._clean_token(context_words[-2])
+            if len(context_words) >= 2
+            else ""
+        )
+
+        if w_prev and w_last:
+            tri_candidates = self.trigrams.get((w_prev, w_last), {})
+            sorted_tri = sorted(
+                tri_candidates.items(), key=lambda x: x[1], reverse=True
+            )
+            for next_w, _ in sorted_tri:
+                if next_w not in seen:
+                    results.append(next_w)
+                    seen.add(next_w)
+                if len(results) >= limit:
+                    return results
+
+        if w_last:
+            bi_candidates = self.bigrams.get(w_last, {})
+            sorted_bi = sorted(
+                bi_candidates.items(), key=lambda x: x[1], reverse=True
+            )
+            for next_w, bi_freq in sorted_bi:
+                if next_w not in seen:
+                    tri_cont = self.trigrams.get((w_last, next_w), {})
+                    if tri_cont:
+                        top_w3, top_f3 = max(
+                            tri_cont.items(), key=lambda x: x[1]
+                        )
+                        if top_f3 >= 4 and bi_freq >= 4:
+                            phrase = f"{next_w} {top_w3}"
+                            results.append(phrase)
+                            seen.add(next_w)
+                            seen.add(phrase)
+                            if len(results) >= limit:
+                                return results
+                            continue
+
+                    results.append(next_w)
+                    seen.add(next_w)
+                if len(results) >= limit:
+                    return results
+
+        return results[:limit]
+
+    @staticmethod
+    def _damerau_levenshtein(s1, s2):
+        len1, len2 = len(s1), len(s2)
+        if abs(len1 - len2) > 2:
+            return 99
+        dp = list(range(len2 + 1))
+        for i in range(1, len1 + 1):
+            prev = dp[0]
+            dp[0] = i
+            for j in range(1, len2 + 1):
+                temp = dp[j]
+                cost = 0 if s1[i - 1] == s2[j - 1] else 1
+                dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+                prev = temp
+        if len1 >= 2 and len2 >= 2:
+            for k in range(min(len1, len2) - 1):
+                if s1[k] == s2[k + 1] and s1[k + 1] == s2[k]:
+                    swapped = s1[:k] + s1[k + 1] + s1[k] + s1[k + 2 :]
+                    if swapped == s2:
+                        return 1
+        return dp[len2]
+
+    def get_prefix_matches(
+        self, prefix, context_words=None, lang=None, limit=3
+    ):
+        if not prefix:
+            return []
+        detected_lang = lang if lang else self._detect_word_lang(prefix)
+        p_low = prefix.lower()
+        is_cap = prefix[0].isupper()
+        target_dict = self.words_freq.get(detected_lang, {})
+        candidates = self.prefix_index.get(detected_lang, {}).get(
+            p_low[0], set()
+        )
+
+        context_boost_words = set()
+        if context_words:
+            for w in self.get_swift_next_predictions(context_words, limit=5):
+                first_token = w.split()[0].lower()
+                context_boost_words.add(first_token)
+
+        exact_matches = []
+        for w_low in candidates:
+            if w_low.startswith(p_low):
+                orig_word, freq = target_dict[w_low]
+                boost = 5000 if w_low in context_boost_words else 0
+                exact_matches.append((orig_word, freq + boost, w_low == p_low))
+
+        exact_matches.sort(key=lambda x: (-x[1], not x[2], len(x[0])))
+        results = []
+        seen = set()
+        for orig_word, _, _ in exact_matches[:limit]:
+            formatted = orig_word.capitalize() if is_cap else orig_word
+            results.append(formatted)
+            seen.add(orig_word.lower())
+
+        if len(results) < limit and len(p_low) >= 2:
+            max_dist = 1 if len(p_low) <= 4 else 2
+            fuzzy_matches = []
+            for w_low in candidates:
+                if w_low in seen:
+                    continue
+                if abs(len(w_low) - len(p_low)) > max_dist + 2:
+                    continue
+                dist = self._damerau_levenshtein(p_low, w_low)
+                if dist <= max_dist:
+                    orig_word, freq = target_dict[w_low]
+                    fuzzy_matches.append((orig_word, dist, freq))
+                elif len(w_low) > len(p_low):
+                    pref_slice = w_low[: len(p_low)]
+                    dist_pref = self._damerau_levenshtein(p_low, pref_slice)
+                    if dist_pref == 1:
+                        orig_word, freq = target_dict[w_low]
+                        fuzzy_matches.append((orig_word, 1.5, freq))
+
+            fuzzy_matches.sort(key=lambda x: (x[1], -x[2], len(x[0])))
+            for orig_word, _, _ in fuzzy_matches:
+                if len(results) >= limit:
+                    break
+                if orig_word.lower() not in seen:
+                    formatted = orig_word.capitalize() if is_cap else orig_word
+                    results.append(formatted)
+                    seen.add(orig_word.lower())
+
+        return results
+
+
+def find_hvk_window():
+    target_rect = None
+    kernel32 = ctypes.windll.kernel32
+
+    def enum_cb(hwnd, _):
+        nonlocal target_rect
+        if not win32gui.IsWindowVisible(hwnd):
+            return
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            h_proc = kernel32.OpenProcess(0x1000, False, pid)
+            if h_proc:
+                buf = ctypes.create_unicode_buffer(512)
+                size = ctypes.c_ulong(512)
+                if kernel32.QueryFullProcessImageNameW(
+                    h_proc, 0, buf, ctypes.byref(size)
+                ):
+                    exe_name = os.path.basename(buf.value).lower()
+                    is_hvk = exe_name in HVK_PROCESS_NAMES or (
+                        "hvk" in exe_name and "svc" not in exe_name
+                    )
+                    if is_hvk:
+                        rect = win32gui.GetWindowRect(hwnd)
+                        if (rect[2] - rect[0]) > 200 and (
+                            rect[3] - rect[1]
+                        ) > 80:
+                            target_rect = rect
+                kernel32.CloseHandle(h_proc)
+        except Exception:
+            pass
+
+    win32gui.EnumWindows(enum_cb, None)
+    return target_rect
+
+
+class HVKOverlayBar:
+    def __init__(self, settings, predictor):
+        self.settings = settings
+        self.predictor = predictor
+        self.bar_height = int(settings.get("bar_height", "38"))
+        self.num_suggestions = 3
+
+        self.context_words = []
+        self.current_prefix = ""
+        self.current_lang = get_active_language()
+        self.state_lock = threading.Lock()
+        self.ai_request_id = 0
+        self.listener = None
+        self.is_injecting = False
+
+        self.root = tk.Tk()
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.configure(bg=BG_COLOR)
+
+        self.root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        win32gui.SetWindowLong(
+            hwnd,
+            win32con.GWL_EXSTYLE,
+            ex_style | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_TOOLWINDOW,
+        )
+
+        self.lang_label = tk.Label(
+            self.root,
+            text="UA" if self.current_lang == "uk" else "EN",
+            bg="#252526",
+            fg=ACCENT_COLOR,
+            font=("Segoe UI", 9, "bold"),
+            width=3,
+        )
+        self.lang_label.pack(side="left", fill="y", padx=(2, 0), pady=3)
+
+        self.buttons = []
+        for i in range(self.num_suggestions):
+            base_bg = BTN_CENTER_BG if i == 1 else BTN_BG
+            btn = tk.Button(
+                self.root,
+                text="",
+                bg=base_bg,
+                fg=TEXT_COLOR,
+                activebackground=BTN_HOVER,
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                font=("Segoe UI", 11, "bold"),
+                cursor="hand2",
+                command=lambda idx=i: self.on_suggestion_click(idx),
+            )
+            btn.pack(side="left", fill="both", expand=True, padx=2, pady=3)
+            self.buttons.append(btn)
+
+        self.close_btn = tk.Button(
+            self.root,
+            text="‚úï",
+            bg=BTN_BG,
+            fg="#AAAAAA",
+            activebackground=CLOSE_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            font=("Segoe UI", 10, "bold"),
+            width=3,
+            cursor="hand2",
+            command=self.exit_app,
+        )
+        self.close_btn.pack(side="right", fill="y", padx=(2, 2), pady=3)
+        self.close_btn.bind(
+            "<Enter>",
+            lambda _: self.close_btn.config(bg=CLOSE_HOVER, fg="#FFFFFF"),
+        )
+        self.close_btn.bind(
+            "<Leave>",
+            lambda _: self.close_btn.config(bg=BTN_BG, fg="#AAAAAA"),
+        )
+
+        self.settings_btn = tk.Button(
+            self.root,
+            text="‚öô",
+            bg=BTN_BG,
+            fg="#AAAAAA",
+            activebackground=BTN_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            font=("Segoe UI", 11),
+            width=3,
+            cursor="hand2",
+            command=self.reopen_settings,
+        )
+        self.settings_btn.pack(side="right", fill="y", padx=(0, 0), pady=3)
+
+        self.current_suggestions = [""] * self.num_suggestions
+        self.is_visible = False
+        self._track_hvk_position()
+
+    def exit_app(self):
+        if self.listener:
+            try:
+                self.listener.stop()
+            except Exception:
+                pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def reopen_settings(self):
+        self.root.withdraw()
+        self.is_visible = False
+        updated = show_setup_dialog(self.settings, force_open=True)
+        self.settings.update(updated)
+        self.predictor = SwiftPredictor(
+            self.settings.get("ua_dict_path", ""),
+            self.settings.get("en_dict_path", ""),
+        )
+
+    def _track_hvk_position(self):
+        active_lang = get_active_language()
+        if active_lang != self.current_lang:
+            self.current_lang = active_lang
+            self.lang_label.config(text="UA" if active_lang == "uk" else "EN")
+
+        rect = find_hvk_window()
+        if rect:
+            left, top, right, _ = rect
+            width = right - left
+            bar_y = max(0, top - self.bar_height)
+            self.root.geometry(f"{width}x{self.bar_height}+{left}+{bar_y}")
+            if not self.is_visible:
+                self.root.deiconify()
+                self.is_visible = True
+        else:
+            if self.is_visible:
+                self.root.withdraw()
+                self.is_visible = False
+        self.root.after(100, self._track_hvk_position)
+
+    def _arrange_swift_slots(self, ranked_words):
+        slots = ["", "", ""]
+        if len(ranked_words) >= 1:
+            slots[1] = ranked_words[0]
+        if len(ranked_words) >= 2:
+            slots[0] = ranked_words[1]
+        if len(ranked_words) >= 3:
+            slots[2] = ranked_words[2]
+        return slots
+
+    def update_buttons(self, ranked_words, is_ai=False):
+        slots = self._arrange_swift_slots(ranked_words)
+        for i in range(self.num_suggestions):
+            word = slots[i]
+            self.current_suggestions[i] = word
+            if i == 1 and word:
+                fg_color = ACCENT_COLOR
+            else:
+                fg_color = ACCENT_COLOR if is_ai else TEXT_COLOR
+            self.buttons[i].config(text=word, fg=fg_color)
+
+    def fetch_ai_fallback_words(
+        self, recent_words, req_id, lang, existing_local
+    ):
+        api_key = self.settings.get("gemini_api_key", "").strip()
+        model = (
+            self.settings.get("gemini_model", "gemini-2.5-flash").strip()
+            or "gemini-2.5-flash"
+        )
+
+        if not recent_words or not api_key:
+            return
+
+        needed = self.num_suggestions - len(existing_local)
+        if needed <= 0:
+            return
+
+        lang_name = (
+            "—É–∫—Ä–∞—ó–Ω—Å—å–∫–æ—é –º–æ–≤–æ—é"
+            if lang == "uk"
+            else "–∞–Ω–≥–ª—ñ–π—Å—å–∫–æ—é –º–æ–≤–æ—é (English)"
+        )
+        phrase = " ".join(recent_words[-8:])
+        exclude_note = (
+            f" –ù–µ –ø–æ–≤—Ç–æ—Ä—é–π: {', '.join(existing_local)}."
+            if existing_local
+            else ""
+        )
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent?key={api_key}"
+        )
+        prompt = (
+            f"–¢–∏ –∫–ª–∞–≤—ñ–∞—Ç—É—Ä–∞ SwiftKey. –ù–∞–ø–∏—Å–∞–Ω–æ: ¬´{phrase}¬ª.\n"
+            f"–ù–∞–∑–≤–∏ —Ä—ñ–≤–Ω–æ {needed} –Ω–∞—Å—Ç—É–ø–Ω–∏—Ö —Å–ª–æ–≤–∞ {lang_name}.{exclude_note}\n"
+            f"–í–∏–≤–µ–¥–∏ –¢–Ü–õ–¨–ö–ò {needed} —Å–ª—ñ–≤ —á–µ—Ä–µ–∑ –∫–æ–º—É –±–µ–∑ –ø–æ—è—Å–Ω–µ–Ω—å."
+        )
+        gen_cfg = {"temperature": 0.3, "maxOutputTokens": 100}
+        if "2.5" in model:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+        ai_words = []
+        try:
+            resp = requests.post(url, json=payload, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    raw = " ".join(p.get("text", "") for p in parts)
+                    parsed = [
+                        re.sub(r"[^\w'-]", "", w.strip())
+                        for w in re.split(r"[,;\n]+", raw)
+                    ]
+                    ai_words = [w.lower() for w in parsed if len(w) >= 1]
+        except Exception:
+            ai_words = []
+
+        if not ai_words:
+            return
+
+        merged = list(existing_local)
+        seen = {w.lower() for w in merged}
+        for w in ai_words:
+            if w not in seen:
+                merged.append(w)
+                seen.add(w)
+            if len(merged) >= self.num_suggestions:
+                break
+
+        with self.state_lock:
+            if req_id == self.ai_request_id and self.current_prefix == "":
+                self.root.after(
+                    0, lambda: self.update_buttons(merged, is_ai=True)
+                )
+
+    def _trigger_next_word_prediction(self, recent_snapshot, req_id, lang):
+        local_ranked = self.predictor.get_swift_next_predictions(
+            recent_snapshot, limit=self.num_suggestions
+        )
+        self.root.after(
+            0,
+            lambda: self.update_buttons(
+                local_ranked, is_ai=bool(local_ranked)
+            ),
+        )
+
+        if len(local_ranked) < self.num_suggestions:
+            api_key = self.settings.get("gemini_api_key", "").strip()
+            if api_key and recent_snapshot:
+                threading.Thread(
+                    target=self.fetch_ai_fallback_words,
+                    args=(recent_snapshot, req_id, lang, local_ranked),
+                    daemon=True,
+                ).start()
+
+    def on_suggestion_click(self, idx):
+        chosen = self.current_suggestions[idx]
+        if not chosen:
+            return
+        lang = self.predictor._detect_word_lang(chosen)
+        chosen_tokens = chosen.split()
+
+        with self.state_lock:
+            typed = self.current_prefix
+            self.current_prefix = ""
+            for tok in chosen_tokens:
+                p1 = (
+                    self.context_words[-1]
+                    if len(self.context_words) >= 1
+                    else None
+                )
+                p2 = (
+                    self.context_words[-2]
+                    if len(self.context_words) >= 2
+                    else None
+                )
+                self.predictor.learn_sequence(
+                    tok, prev_word=p1, prev_prev_word=p2
+                )
+                self.context_words.append(tok)
+                if len(self.context_words) > 15:
+                    self.context_words.pop(0)
+            self.ai_request_id += 1
+            req_id = self.ai_request_id
+            recent_snapshot = list(self.context_words)
+
+        self.is_injecting = True
+        try:
+            if typed and chosen.lower().startswith(typed.lower()):
+                tail = chosen[len(typed) :] + " "
+                paste_text_instantly(tail, backspace_count=0)
+            else:
+                paste_text_instantly(chosen + " ", backspace_count=len(typed))
+        finally:
+            self.root.after(60, lambda: setattr(self, "is_injecting", False))
+
+        self._trigger_next_word_prediction(recent_snapshot, req_id, lang)
+
+    @staticmethod
+    def _extract_char_from_key(key):
+        ch = getattr(key, "char", None)
+        if ch and ord(ch) >= 32:
+            return ch
+        vk = getattr(key, "vk", None)
+        if not vk:
+            return ""
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        thread_id = user32.GetWindowThreadProcessId(hwnd, None)
+        hkl = user32.GetKeyboardLayout(thread_id)
+        scan_code = user32.MapVirtualKeyExW(vk, 0, hkl)
+        key_state = (ctypes.c_ubyte * 256)()
+        if user32.GetKeyState(0x10) & 0x8000:
+            key_state[0x10] = 0x80
+        if user32.GetKeyState(0x14) & 0x0001:
+            key_state[0x14] = 0x01
+        buf = ctypes.create_unicode_buffer(8)
+        res = user32.ToUnicodeEx(vk, scan_code, key_state, buf, len(buf), 0, hkl)
+        if res == 1:
+            return buf.value[0]
+        return ""
+
+    def _commit_word(self, finished_word, trigger_next=True):
+        with self.state_lock:
+            self.current_prefix = ""
+            if finished_word:
+                p1 = (
+                    self.context_words[-1]
+                    if len(self.context_words) >= 1
+                    else None
+                )
+                p2 = (
+                    self.context_words[-2]
+                    if len(self.context_words) >= 2
+                    else None
+                )
+                self.predictor.learn_sequence(
+                    finished_word, prev_word=p1, prev_prev_word=p2
+                )
+                self.context_words.append(finished_word)
+                if len(self.context_words) > 15:
+                    self.context_words.pop(0)
+            self.ai_request_id += 1
+            req_id = self.ai_request_id
+            recent_snapshot = list(self.context_words)
+
+        if trigger_next and recent_snapshot:
+            lang = self.predictor._detect_word_lang(recent_snapshot[-1])
+            self._trigger_next_word_prediction(recent_snapshot, req_id, lang)
+        elif not recent_snapshot:
+            self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+
+    def on_key_press(self, key):
+        if self.is_injecting:
+            return
+
+        if key == keyboard.Key.backspace:
+            with self.state_lock:
+                if self.current_prefix:
+                    self.current_prefix = self.current_prefix[:-1]
+                    prefix_snapshot = self.current_prefix
+                else:
+                    prefix_snapshot = ""
+                ctx_snapshot = list(self.context_words)
+
+            if prefix_snapshot:
+                matches = self.predictor.get_prefix_matches(
+                    prefix_snapshot,
+                    context_words=ctx_snapshot,
+                    limit=self.num_suggestions,
+                )
+                self.root.after(
+                    0, lambda: self.update_buttons(matches, is_ai=False)
+                )
+            else:
+                self.root.after(
+                    0, lambda: self.update_buttons([], is_ai=False)
+                )
+            return
+
+        if key in (keyboard.Key.space, keyboard.Key.enter):
+            with self.state_lock:
+                finished_word = self.current_prefix.strip()
+            self._commit_word(finished_word, trigger_next=True)
+            return
+
+        ch = self._extract_char_from_key(key)
+        if not ch:
+            return
+
+        if ch in (",", ".", "!", "?", ";", ":"):
+            with self.state_lock:
+                finished_word = self.current_prefix.strip()
+            self._commit_word(finished_word, trigger_next=False)
+            return
+
+        if re.match(r"[–∞-—è–ê-–Ø—ñ–Ü—ó–á—î–Ñ“ë“êa-zA-Z'-]", ch):
+            with self.state_lock:
+                self.current_prefix += ch
+                prefix_snapshot = self.current_prefix
+                ctx_snapshot = list(self.context_words)
+                self.ai_request_id += 1
+            matches = self.predictor.get_prefix_matches(
+                prefix_snapshot,
+                context_words=ctx_snapshot,
+                limit=self.num_suggestions,
+            )
+            self.root.after(
+                0, lambda: self.update_buttons(matches, is_ai=False)
+            )
+
+    def run(self):
+        self.listener = keyboard.Listener(on_press=self.on_key_press)
+        self.listener.daemon = True
+        self.listener.start()
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    settings = load_config()
+    settings = show_setup_dialog(settings, force_open=False)
+    predictor = SwiftPredictor(
+        settings.get("ua_dict_path", ""),
+        settings.get("en_dict_path", ""),
+    )
+    app = HVKOverlayBar(settings, predictor)
+    app.run()
