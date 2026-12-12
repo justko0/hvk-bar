@@ -217,7 +217,6 @@ def show_setup_dialog(current_settings, force_open=False):
         if file_path:
             norm_path = os.path.normpath(file_path)
             ua_var.set(norm_path)
-            # Якщо англійський ще не обрано, перевіряємо чи є en.dic у тій же папці
             if not en_var.get().strip():
                 candidate_en = os.path.join(os.path.dirname(norm_path), "en.dic")
                 if os.path.isfile(candidate_en):
@@ -325,7 +324,6 @@ class SmartPredictor:
         self.ua_dict_path = ua_dict_path
         self.en_dict_path = en_dict_path
 
-        # Зберігаємо базу пам'яті в папці зі словниками (або поруч із програмою)
         ref_path = ua_dict_path if ua_dict_path else en_dict_path
         storage_dir = os.path.dirname(ref_path) if ref_path and os.path.exists(os.path.dirname(ref_path)) else BASE_DIR
         self.db_path = os.path.join(storage_dir, "hvk_context_memory.db")
@@ -369,11 +367,9 @@ class SmartPredictor:
             self.words_freq[lang][w] = f
         conn.close()
 
-        # Підвантажуємо вказані користувачем словники
         self._read_dic_file(self.ua_dict_path, forced_lang="uk", base_boost=0)
         self._read_dic_file(self.en_dict_path, forced_lang="en", base_boost=0)
 
-        # Також автоматично підхоплюємо custom.dic з цієї ж папки, якщо він там є
         custom_dic = os.path.join(storage_dir, "custom.dic")
         if os.path.isfile(custom_dic):
             self._read_dic_file(custom_dic, forced_lang=None, base_boost=50)
@@ -606,3 +602,25 @@ class HVKOverlayBar:
 
         self.update_buttons(["..."], is_ai=True)
         threading.Thread(
+            target=self.fetch_ai_next_words,
+            args=(recent_snapshot, req_id, lang),
+            daemon=True,
+        ).start()
+
+    def on_key_press(self, key):
+        lang = get_active_language()
+        try:
+            if hasattr(key, "char") and key.char and re.match(r"[а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", key.char):
+                with self.state_lock:
+                    self.current_prefix += key.char
+                    prefix_snapshot = self.current_prefix
+                    self.ai_request_id += 1
+                matches = self.predictor.get_prefix_matches(
+                    prefix_snapshot, lang, limit=self.num_suggestions
+                )
+                self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
+                return
+        except Exception:
+            pass
+
+        if key
