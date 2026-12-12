@@ -1,6 +1,5 @@
 import configparser
 import ctypes
-from ctypes import wintypes
 import os
 import re
 import sqlite3
@@ -14,6 +13,7 @@ import win32clipboard
 import win32con
 import win32gui
 import win32process
+from pynput import keyboard
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -29,29 +29,6 @@ CLOSE_HOVER = "#C42B1C"
 TEXT_COLOR = "#F3F3F3"
 ACCENT_COLOR = "#4FC3F7"
 HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
-
-WH_KEYBOARD_LL = 13
-WM_KEYDOWN = 0x0100
-WM_SYSKEYDOWN = 0x0104
-VK_PACKET = 0xE7
-VK_BACK = 0x08
-VK_RETURN = 0x0D
-VK_SPACE = 0x20
-
-
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("vkCode", wintypes.DWORD),
-        ("scanCode", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
-    ]
-
-
-HOOKPROC = ctypes.WINFUNCTYPE(
-    ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, ctypes.POINTER(KBDLLHOOKSTRUCT)
-)
 
 
 def get_active_language():
@@ -347,11 +324,20 @@ class SmartPredictor:
         self.db_path = os.path.join(storage_dir, "hvk_context_memory.db")
 
         self.words_freq = {"uk": {}, "en": {}}
+        self.prefix_index = {"uk": {}, "en": {}}
         self._init_db(storage_dir)
 
     @staticmethod
     def _detect_word_lang(word):
         return "uk" if re.search(r"[а-яА-ЯіІїЇєЄґҐ]", word) else "en"
+
+    def _add_word_to_memory(self, word, freq):
+        lang = self._detect_word_lang(word)
+        w_low = word.lower()
+        if w_low not in self.words_freq[lang] or freq > self.words_freq[lang][w_low][1]:
+            self.words_freq[lang][w_low] = (word, freq)
+            first_ch = w_low[0]
+            self.prefix_index[lang].setdefault(first_ch, set()).add(w_low)
 
     def _read_dic_file(self, file_path, forced_lang=None, base_boost=0):
         if not file_path or not os.path.isfile(file_path):
@@ -372,8 +358,11 @@ class SmartPredictor:
             if not word or len(word) < 2 or word.isdigit():
                 continue
             lang = forced_lang if forced_lang else self._detect_word_lang(word)
-            if word not in self.words_freq[lang]:
-                self.words_freq[lang][word] = max(1, (total - idx) // 500) + base_boost
+            w_low = word.lower()
+            if w_low not in self.words_freq[lang]:
+                freq = max(1, (total - idx) // 500) + base_boost
+                self.words_freq[lang][w_low] = (word, freq)
+                self.prefix_index[lang].setdefault(w_low[0], set()).add(w_low)
 
     def _init_db(self, storage_dir):
         conn = sqlite3.connect(self.db_path)
@@ -381,8 +370,8 @@ class SmartPredictor:
         c.execute("CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER)")
         c.execute("SELECT word, freq FROM user_words")
         for w, f in c.fetchall():
-            lang = self._detect_word_lang(w)
-            self.words_freq[lang][w] = f
+            if w and len(w) >= 2:
+                self._add_word_to_memory(w, f)
         conn.close()
 
         self._read_dic_file(self.ua_dict_path, forced_lang="uk", base_boost=0)
@@ -392,14 +381,19 @@ class SmartPredictor:
         if os.path.isfile(custom_dic):
             self._read_dic_file(custom_dic, forced_lang=None, base_boost=50)
 
-    def learn_word(self, word):
+    def learn_word(self, word, force_new=False):
         clean = re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", word)
         if len(clean) < 3 or len(clean) > 35:
             return
         lang = self._detect_word_lang(clean)
-        self.words_freq[lang][clean] = self.words_freq[lang].get(clean, 0) + 5
+        w_low = clean.lower()
+        if not force_new and w_low not in self.words_freq[lang]:
+            return
+        current_freq = self.words_freq[lang][w_low][1] if w_low in self.words_freq[lang] else 10
+        new_freq = current_freq + 5
+        self._add_word_to_memory(clean, new_freq)
         threading.Thread(
-            target=self._save_to_db, args=(clean, self.words_freq[lang][clean]), daemon=True
+            target=self._save_to_db, args=(clean, new_freq), daemon=True
         ).start()
 
     def _save_to_db(self, word, freq):
@@ -412,6 +406,28 @@ class SmartPredictor:
         conn.commit()
         conn.close()
 
+    @staticmethod
+    def _damerau_levenshtein(s1, s2):
+        len1, len2 = len(s1), len(s2)
+        if abs(len1 - len2) > 2:
+            return 99
+        dp = list(range(len2 + 1))
+        for i in range(1, len1 + 1):
+            prev = dp[0]
+            dp[0] = i
+            for j in range(1, len2 + 1):
+                temp = dp[j]
+                cost = 0 if s1[i - 1] == s2[j - 1] else 1
+                dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+                prev = temp
+        if len1 >= 2 and len2 >= 2:
+            for k in range(min(len1, len2) - 1):
+                if s1[k] == s2[k + 1] and s1[k + 1] == s2[k]:
+                    swapped = s1[:k] + s1[k + 1] + s1[k] + s1[k + 2:]
+                    if swapped == s2:
+                        return 1
+        return dp[len2]
+
     def get_prefix_matches(self, prefix, lang=None, limit=4):
         if not prefix:
             return []
@@ -419,13 +435,51 @@ class SmartPredictor:
         p_low = prefix.lower()
         is_cap = prefix[0].isupper()
         target_dict = self.words_freq.get(detected_lang, {})
+        candidates = self.prefix_index.get(detected_lang, {}).get(p_low[0], set())
 
-        matches = [
-            (w, f) for w, f in target_dict.items()
-            if w.lower().startswith(p_low) and w.lower() != p_low
-        ]
-        matches.sort(key=lambda x: x[1], reverse=True)
-        return [w.capitalize() if is_cap else w for w, _ in matches[:limit]]
+        exact_matches = []
+        for w_low in candidates:
+            if w_low.startswith(p_low):
+                orig_word, freq = target_dict[w_low]
+                exact_matches.append((orig_word, freq, w_low == p_low))
+
+        exact_matches.sort(key=lambda x: (not x[2], -x[1], len(x[0])))
+        results = []
+        seen = set()
+        for orig_word, _, _ in exact_matches[:limit]:
+            formatted = orig_word.capitalize() if is_cap else orig_word
+            results.append(formatted)
+            seen.add(orig_word.lower())
+
+        if len(results) < limit and len(p_low) >= 2:
+            max_dist = 1 if len(p_low) <= 4 else 2
+            fuzzy_matches = []
+            for w_low in candidates:
+                if w_low in seen:
+                    continue
+                if abs(len(w_low) - len(p_low)) > max_dist + 2:
+                    continue
+                dist = self._damerau_levenshtein(p_low, w_low)
+                if dist <= max_dist:
+                    orig_word, freq = target_dict[w_low]
+                    fuzzy_matches.append((orig_word, dist, freq))
+                elif len(w_low) > len(p_low):
+                    pref_slice = w_low[:len(p_low)]
+                    dist_pref = self._damerau_levenshtein(p_low, pref_slice)
+                    if dist_pref == 1:
+                        orig_word, freq = target_dict[w_low]
+                        fuzzy_matches.append((orig_word, 1.5, freq))
+
+            fuzzy_matches.sort(key=lambda x: (x[1], -x[2], len(x[0])))
+            for orig_word, _, _ in fuzzy_matches:
+                if len(results) >= limit:
+                    break
+                if orig_word.lower() not in seen:
+                    formatted = orig_word.capitalize() if is_cap else orig_word
+                    results.append(formatted)
+                    seen.add(orig_word.lower())
+
+        return results
 
 
 def find_hvk_window():
@@ -468,8 +522,7 @@ class HVKOverlayBar:
         self.current_lang = get_active_language()
         self.state_lock = threading.Lock()
         self.ai_request_id = 0
-        self.hook_id = None
-        self._hook_proc = None
+        self.listener = None
 
         self.root = tk.Tk()
         self.root.overrideredirect(True)
@@ -552,12 +605,11 @@ class HVKOverlayBar:
         self._track_hvk_position()
 
     def exit_app(self):
-        if self.hook_id:
+        if self.listener:
             try:
-                ctypes.windll.user32.UnhookWindowsHookEx(self.hook_id)
+                self.listener.stop()
             except Exception:
                 pass
-            self.hook_id = None
         try:
             self.root.destroy()
         except Exception:
@@ -649,7 +701,7 @@ class HVKOverlayBar:
             req_id = self.ai_request_id
             recent_snapshot = list(self.context_words)
 
-        self.predictor.learn_word(chosen)
+        self.predictor.learn_word(chosen, force_new=True)
         paste_text_instantly(chosen + " ", backspace_count=chars_to_erase)
 
         self.update_buttons(["..."], is_ai=True)
@@ -660,29 +712,31 @@ class HVKOverlayBar:
         ).start()
 
     @staticmethod
-    def _vk_to_unicode_char(vk_code, scan_code):
-        if vk_code == VK_PACKET:
-            return chr(scan_code)
-
+    def _extract_char_from_key(key):
+        ch = getattr(key, "char", None)
+        if ch and ord(ch) >= 32:
+            return ch
+        vk = getattr(key, "vk", None)
+        if not vk:
+            return ""
         user32 = ctypes.windll.user32
         hwnd = user32.GetForegroundWindow()
         thread_id = user32.GetWindowThreadProcessId(hwnd, None)
         hkl = user32.GetKeyboardLayout(thread_id)
-
+        scan_code = user32.MapVirtualKeyExW(vk, 0, hkl)
         key_state = (ctypes.c_ubyte * 256)()
         if user32.GetKeyState(0x10) & 0x8000:
             key_state[0x10] = 0x80
         if user32.GetKeyState(0x14) & 0x0001:
             key_state[0x14] = 0x01
-
         buf = ctypes.create_unicode_buffer(8)
-        res = user32.ToUnicodeEx(vk_code, scan_code, key_state, buf, len(buf), 0, hkl)
+        res = user32.ToUnicodeEx(vk, scan_code, key_state, buf, len(buf), 0, hkl)
         if res == 1:
             return buf.value[0]
         return ""
 
-    def _process_key_event(self, vk_code, scan_code):
-        if vk_code == VK_BACK:
+    def on_key_press(self, key):
+        if key == keyboard.Key.backspace:
             with self.state_lock:
                 if self.current_prefix:
                     self.current_prefix = self.current_prefix[:-1]
@@ -698,7 +752,7 @@ class HVKOverlayBar:
                 self.root.after(0, lambda: self.update_buttons([], is_ai=False))
             return
 
-        if vk_code in (VK_SPACE, VK_RETURN):
+        if key in (keyboard.Key.space, keyboard.Key.enter):
             with self.state_lock:
                 finished_word = self.current_prefix.strip()
                 self.current_prefix = ""
@@ -711,7 +765,7 @@ class HVKOverlayBar:
                 recent_snapshot = list(self.context_words)
 
             if finished_word:
-                self.predictor.learn_word(finished_word)
+                self.predictor.learn_word(finished_word, force_new=False)
 
             if recent_snapshot:
                 lang = self.predictor._detect_word_lang(recent_snapshot[-1])
@@ -725,7 +779,7 @@ class HVKOverlayBar:
                 self.root.after(0, lambda: self.update_buttons([], is_ai=False))
             return
 
-        ch = self._vk_to_unicode_char(vk_code, scan_code)
+        ch = self._extract_char_from_key(key)
         if ch and re.match(r"[а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", ch):
             with self.state_lock:
                 self.current_prefix += ch
@@ -736,28 +790,10 @@ class HVKOverlayBar:
             )
             self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
 
-    def _start_keyboard_hook(self):
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-
-        def low_level_handler(n_code, w_param, l_param):
-            if n_code >= 0 and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                info = l_param.contents
-                self._process_key_event(info.vkCode, info.scanCode)
-            return user32.CallNextHookEx(self.hook_id, n_code, w_param, l_param)
-
-        self._hook_proc = HOOKPROC(low_level_handler)
-        h_mod = kernel32.GetModuleHandleW(None)
-        self.hook_id = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hook_proc, h_mod, 0)
-
-        msg = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
-
     def run(self):
-        hook_thread = threading.Thread(target=self._start_keyboard_hook, daemon=True)
-        hook_thread.start()
+        self.listener = keyboard.Listener(on_press=self.on_key_press)
+        self.listener.daemon = True
+        self.listener.start()
         self.root.mainloop()
 
 
