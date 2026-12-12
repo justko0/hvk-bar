@@ -29,6 +29,22 @@ ACCENT_COLOR = "#4FC3F7"
 HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
 
 
+def get_active_language():
+    """Визначає поточну мовну розкладку активного вікна Windows ('uk' або 'en')."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        thread_id = user32.GetWindowThreadProcessId(hwnd, None)
+        klid = user32.GetKeyboardLayout(thread_id)
+        lang_id = klid & 0xFFFF
+        # 0x0422 — Українська, 0x0409 / 0x0809 — Англійська
+        if lang_id == 0x0422:
+            return "uk"
+        return "en"
+    except Exception:
+        return "uk"
+
+
 def load_config():
     cfg = configparser.ConfigParser()
     if os.path.exists(CONFIG_PATH):
@@ -52,11 +68,9 @@ def save_config(settings_dict):
 
 
 def show_setup_dialog(current_settings, force_open=False):
-    """Вікно налаштувань перед запуском: введення API-ключа та вибір папки зі словниками."""
     api_key = current_settings.get("gemini_api_key", "").strip()
     dict_dir = current_settings.get("dict_dir", "").strip()
 
-    # Якщо налаштування вже є і не натиснуто кнопку налаштувань — пропускаємо діалог
     if not force_open and api_key and dict_dir and os.path.isdir(dict_dir):
         return current_settings
 
@@ -67,7 +81,6 @@ def show_setup_dialog(current_settings, force_open=False):
     dialog.configure(bg=BG_COLOR)
     dialog.attributes("-topmost", True)
 
-    # Центруємо вікно на екрані
     dialog.update_idletasks()
     x = (dialog.winfo_screenwidth() // 2) - 250
     y = (dialog.winfo_screenheight() // 2) - 130
@@ -82,7 +95,6 @@ def show_setup_dialog(current_settings, force_open=False):
 
     dialog.protocol("WM_DELETE_WINDOW", on_close)
 
-    # Блок 1: Введення API-ключа
     tk.Label(
         dialog,
         text="1. Введіть свій Google Gemini API ключ:",
@@ -126,7 +138,6 @@ def show_setup_dialog(current_settings, force_open=False):
         cursor="hand2",
     ).pack(side="right", ipady=3)
 
-    # Блок 2: Вибір папки зі словниками
     tk.Label(
         dialog,
         text="2. Папка, де знаходяться словники (.txt) та база навчання:",
@@ -170,7 +181,6 @@ def show_setup_dialog(current_settings, force_open=False):
         cursor="hand2",
     ).pack(side="right", ipady=3)
 
-    # Кнопка запуску
     def on_save_and_start():
         entered_api = api_var.get().strip()
         entered_dir = dir_var.get().strip()
@@ -217,8 +227,13 @@ class SmartPredictor:
     def __init__(self, dict_dir):
         self.dict_dir = dict_dir
         self.db_path = os.path.join(dict_dir, "hvk_context_memory.db")
-        self.words_freq = {}
+        # Окремі словники під українську та англійську розкладки
+        self.words_freq = {"uk": {}, "en": {}}
         self._init_db()
+
+    @staticmethod
+    def _detect_word_lang(word):
+        return "uk" if re.search(r"[а-яА-ЯіІїЇєЄґҐ]", word) else "en"
 
     def _init_db(self):
         conn = sqlite3.connect(self.db_path)
@@ -226,10 +241,10 @@ class SmartPredictor:
         c.execute("CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER)")
         c.execute("SELECT word, freq FROM user_words")
         for w, f in c.fetchall():
-            self.words_freq[w] = f
+            lang = self._detect_word_lang(w)
+            self.words_freq[lang][w] = f
         conn.close()
 
-        # Підвантажуємо всі .txt словники з обраної папки
         if self.dict_dir and os.path.isdir(self.dict_dir):
             txt_files = glob.glob(os.path.join(self.dict_dir, "*.txt"))
             for file_path in txt_files:
@@ -238,8 +253,9 @@ class SmartPredictor:
                         lines = [line.strip() for line in f if line.strip()]
                     total = len(lines)
                     for idx, w in enumerate(lines):
-                        if w not in self.words_freq:
-                            self.words_freq[w] = max(1, (total - idx) // 500)
+                        lang = self._detect_word_lang(w)
+                        if w not in self.words_freq[lang]:
+                            self.words_freq[lang][w] = max(1, (total - idx) // 500)
                 except Exception:
                     pass
 
@@ -247,8 +263,11 @@ class SmartPredictor:
         clean = re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", word)
         if len(clean) < 3 or len(clean) > 35:
             return
-        self.words_freq[clean] = self.words_freq.get(clean, 0) + 5
-        threading.Thread(target=self._save_to_db, args=(clean, self.words_freq[clean]), daemon=True).start()
+        lang = self._detect_word_lang(clean)
+        self.words_freq[lang][clean] = self.words_freq[lang].get(clean, 0) + 5
+        threading.Thread(
+            target=self._save_to_db, args=(clean, self.words_freq[lang][clean]), daemon=True
+        ).start()
 
     def _save_to_db(self, word, freq):
         conn = sqlite3.connect(self.db_path)
@@ -260,13 +279,15 @@ class SmartPredictor:
         conn.commit()
         conn.close()
 
-    def get_prefix_matches(self, prefix, limit=4):
+    def get_prefix_matches(self, prefix, lang, limit=4):
         if not prefix:
             return []
         p_low = prefix.lower()
         is_cap = prefix[0].isupper()
+        target_dict = self.words_freq.get(lang, {})
+
         matches = [
-            (w, f) for w, f in self.words_freq.items()
+            (w, f) for w, f in target_dict.items()
             if w.lower().startswith(p_low) and w.lower() != p_low
         ]
         matches.sort(key=lambda x: x[1], reverse=True)
@@ -310,6 +331,7 @@ class HVKOverlayBar:
 
         self.context_words = []
         self.current_prefix = ""
+        self.current_lang = get_active_language()
         self.state_lock = threading.Lock()
         self.ai_request_id = 0
         self.kb_controller = keyboard.Controller()
@@ -327,6 +349,17 @@ class HVKOverlayBar:
             win32con.GWL_EXSTYLE,
             ex_style | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_TOOLWINDOW,
         )
+
+        # Індикатор поточної мовної розкладки ліворуч
+        self.lang_label = tk.Label(
+            self.root,
+            text=self.current_lang.upper(),
+            bg="#252526",
+            fg=ACCENT_COLOR,
+            font=("Segoe UI", 9, "bold"),
+            width=3,
+        )
+        self.lang_label.pack(side="left", fill="y", padx=(2, 0), pady=3)
 
         self.buttons = []
         for i in range(self.num_suggestions):
@@ -346,7 +379,6 @@ class HVKOverlayBar:
             btn.pack(side="left", fill="both", expand=True, padx=2, pady=3)
             self.buttons.append(btn)
 
-        # Кнопка швидкого виклику налаштувань (шестірня) праворуч
         self.settings_btn = tk.Button(
             self.root,
             text="⚙",
@@ -368,7 +400,6 @@ class HVKOverlayBar:
         self._track_hvk_position()
 
     def reopen_settings(self):
-        """Дозволяє змінити API або папку словників прямо під час роботи."""
         self.root.withdraw()
         self.is_visible = False
         updated = show_setup_dialog(self.settings, force_open=True)
@@ -376,6 +407,12 @@ class HVKOverlayBar:
         self.predictor = SmartPredictor(self.settings.get("dict_dir", BASE_DIR))
 
     def _track_hvk_position(self):
+        # Оновлюємо індикатор розкладки активного вікна
+        active_lang = get_active_language()
+        if active_lang != self.current_lang:
+            self.current_lang = active_lang
+            self.lang_label.config(text="UA" if active_lang == "uk" else "EN")
+
         rect = find_hvk_window()
         if rect:
             left, top, right, _ = rect
@@ -398,18 +435,19 @@ class HVKOverlayBar:
             self.current_suggestions[i] = word
             self.buttons[i].config(text=word, fg=color)
 
-    def fetch_ai_next_words(self, recent_words, req_id):
+    def fetch_ai_next_words(self, recent_words, req_id, lang):
         api_key = self.settings.get("gemini_api_key", "").strip()
         model = self.settings.get("gemini_model", "gemini-2.5-flash")
         if not recent_words or not api_key:
             return
 
+        lang_name = "українською мовою" if lang == "uk" else "англійською мовою (English)"
         phrase = " ".join(recent_words[-10:])
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         prompt = (
             f"Ти підказка слів на екранній клавіатурі. Користувач щойно написав: «{phrase}».\n"
-            f"Запропонуй рівно {self.num_suggestions} найбільш імовірних НАСТУПНИХ слова, які логічно "
-            f"продовжать цю фразу (з правильним відмінком, родом та мовою тексту).\n"
+            f"Запропонуй рівно {self.num_suggestions} найбільш імовірних НАСТУПНИХ слова виключно {lang_name}, "
+            f"які логічно продовжать цю фразу (з правильним відмінком і родом).\n"
             f"Виведи ТІЛЬКИ {self.num_suggestions} слів через кому, без лапок, крапок і пояснень."
         )
         payload = {
@@ -433,6 +471,7 @@ class HVKOverlayBar:
         chosen = self.current_suggestions[idx]
         if not chosen or chosen == "...":
             return
+        lang = get_active_language()
         with self.state_lock:
             chars_to_erase = len(self.current_prefix)
             self.current_prefix = ""
@@ -452,11 +491,12 @@ class HVKOverlayBar:
         self.update_buttons(["..."], is_ai=True)
         threading.Thread(
             target=self.fetch_ai_next_words,
-            args=(recent_snapshot, req_id),
+            args=(recent_snapshot, req_id, lang),
             daemon=True,
         ).start()
 
     def on_key_press(self, key):
+        lang = get_active_language()
         try:
             if hasattr(key, "char") and key.char is not None:
                 if key.char.isalnum() or key.char in ("'", "-", "’"):
@@ -464,12 +504,12 @@ class HVKOverlayBar:
                         self.current_prefix += key.char
                         prefix_now = self.current_prefix
                         self.ai_request_id += 1
-                    matches = self.predictor.get_prefix_matches(prefix_now, self.num_suggestions)
+                    matches = self.predictor.get_prefix_matches(prefix_now, lang, self.num_suggestions)
                     self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
                 else:
-                    self._commit_current_word()
+                    self._commit_current_word(lang)
             elif key in (keyboard.Key.space, keyboard.Key.enter, keyboard.Key.tab):
-                self._commit_current_word()
+                self._commit_current_word(lang)
             elif key == keyboard.Key.backspace:
                 with self.state_lock:
                     if self.current_prefix:
@@ -477,12 +517,12 @@ class HVKOverlayBar:
                         prefix_now = self.current_prefix
                     else:
                         prefix_now = ""
-                matches = self.predictor.get_prefix_matches(prefix_now, self.num_suggestions)
+                matches = self.predictor.get_prefix_matches(prefix_now, lang, self.num_suggestions)
                 self.root.after(0, lambda: self.update_buttons(matches, is_ai=False))
         except Exception:
             pass
 
-    def _commit_current_word(self):
+    def _commit_current_word(self, lang):
         with self.state_lock:
             finished = self.current_prefix
             self.current_prefix = ""
@@ -499,7 +539,7 @@ class HVKOverlayBar:
         if recent_snapshot:
             threading.Thread(
                 target=self.fetch_ai_next_words,
-                args=(recent_snapshot, req_id),
+                args=(recent_snapshot, req_id, lang),
                 daemon=True,
             ).start()
 
