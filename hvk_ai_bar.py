@@ -6,14 +6,14 @@ import re
 import sqlite3
 import sys
 import threading
-import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
+import winreg
 import requests
 import win32con
 import win32gui
 import win32process
-from pynput import keyboard
+from pynput import keyboard, mouse
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -21,6 +21,8 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
+RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APP_REG_NAME = "HVK_AI_Bar"
 
 BG_COLOR = "#1E1E1E"
 BTN_BG = "#2D2D30"
@@ -90,10 +92,26 @@ KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 VK_BACK = 0x08
 
+EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENT_SKIPOWNPROCESS = 0x0002
+
 ULONG_PTR = (
     ctypes.c_uint64
     if ctypes.sizeof(ctypes.c_void_p) == 8
     else ctypes.c_uint32
+)
+
+WinEventProcType = ctypes.WINFUNCTYPE(
+    None,
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.HWND,
+    wintypes.LONG,
+    wintypes.LONG,
+    wintypes.DWORD,
+    wintypes.DWORD,
 )
 
 
@@ -161,6 +179,38 @@ def _make_unicode_input(ch, flags=0):
     inp.union.ki.time = 0
     inp.union.ki.dwExtraInfo = 0
     return inp
+
+
+def is_autostart_enabled():
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, APP_REG_NAME)
+            return bool(val)
+    except Exception:
+        return False
+
+
+def set_autostart(enable):
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            if enable:
+                if getattr(sys, "frozen", False):
+                    cmd = f'"{sys.executable}"'
+                else:
+                    script = os.path.abspath(__file__)
+                    cmd = f'"{sys.executable}" "{script}"'
+                winreg.SetValueEx(key, APP_REG_NAME, 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, APP_REG_NAME)
+                except FileNotFoundError:
+                    pass
+    except Exception:
+        pass
 
 
 def get_active_language():
@@ -330,7 +380,11 @@ def load_config():
         cfg.read(CONFIG_PATH, encoding="utf-8")
         if "SETTINGS" in cfg:
             data = dict(cfg["SETTINGS"])
-            data["num_suggestions"] = "3"
+            try:
+                n = int(data.get("num_suggestions", "3"))
+                data["num_suggestions"] = str(max(3, min(5, n)))
+            except ValueError:
+                data["num_suggestions"] = "3"
             return data
     return {
         "gemini_api_key": "",
@@ -353,6 +407,8 @@ def show_setup_dialog(current_settings, force_open=False):
     api_key = current_settings.get("gemini_api_key", "").strip()
     ua_path = current_settings.get("ua_dict_path", "").strip()
     en_path = current_settings.get("en_dict_path", "").strip()
+    cur_model = current_settings.get("gemini_model", "gemini-2.5-flash").strip()
+    cur_num = current_settings.get("num_suggestions", "3").strip()
 
     has_valid_dict = (
         (ua_path and os.path.isfile(ua_path))
@@ -363,14 +419,14 @@ def show_setup_dialog(current_settings, force_open=False):
 
     dialog = tk.Tk()
     dialog.title("Налаштування HVK AI Bar")
-    dialog.geometry("560x390")
+    dialog.geometry("560x485")
     dialog.resizable(False, False)
     dialog.configure(bg=BG_COLOR)
     dialog.attributes("-topmost", True)
 
     dialog.update_idletasks()
     x = (dialog.winfo_screenwidth() // 2) - 280
-    y = (dialog.winfo_screenheight() // 2) - 195
+    y = (dialog.winfo_screenheight() // 2) - 242
     dialog.geometry(f"+{x}+{y}")
 
     result = {}
@@ -388,7 +444,7 @@ def show_setup_dialog(current_settings, force_open=False):
         bg=BG_COLOR,
         fg=TEXT_COLOR,
         font=("Segoe UI", 10, "bold"),
-    ).pack(anchor="w", padx=20, pady=(15, 4))
+    ).pack(anchor="w", padx=20, pady=(14, 4))
 
     api_frame = tk.Frame(dialog, bg=BG_COLOR)
     api_frame.pack(fill="x", padx=20)
@@ -430,7 +486,7 @@ def show_setup_dialog(current_settings, force_open=False):
         bg=BG_COLOR,
         fg=TEXT_COLOR,
         font=("Segoe UI", 10, "bold"),
-    ).pack(anchor="w", padx=20, pady=(14, 4))
+    ).pack(anchor="w", padx=20, pady=(12, 4))
 
     ua_frame = tk.Frame(dialog, bg=BG_COLOR)
     ua_frame.pack(fill="x", padx=20)
@@ -481,7 +537,7 @@ def show_setup_dialog(current_settings, force_open=False):
         bg=BG_COLOR,
         fg=TEXT_COLOR,
         font=("Segoe UI", 10, "bold"),
-    ).pack(anchor="w", padx=20, pady=(14, 4))
+    ).pack(anchor="w", padx=20, pady=(12, 4))
 
     en_frame = tk.Frame(dialog, bg=BG_COLOR)
     en_frame.pack(fill="x", padx=20)
@@ -519,6 +575,76 @@ def show_setup_dialog(current_settings, force_open=False):
         cursor="hand2",
     ).pack(side="right", ipady=3)
 
+    extra_frame = tk.Frame(dialog, bg=BG_COLOR)
+    extra_frame.pack(fill="x", padx=20, pady=(14, 4))
+
+    left_opt = tk.Frame(extra_frame, bg=BG_COLOR)
+    left_opt.pack(side="left", fill="x", expand=True)
+    tk.Label(
+        left_opt,
+        text="4. Кількість підказок:",
+        bg=BG_COLOR,
+        fg=TEXT_COLOR,
+        font=("Segoe UI", 9, "bold"),
+    ).pack(anchor="w")
+
+    num_var = tk.StringVar(value=cur_num if cur_num in ("3", "4", "5") else "3")
+    num_menu = tk.OptionMenu(left_opt, num_var, "3", "4", "5")
+    num_menu.config(
+        bg=BTN_BG,
+        fg="#FFFFFF",
+        activebackground=BTN_HOVER,
+        activeforeground="#FFFFFF",
+        relief="flat",
+        highlightthickness=0,
+        font=("Segoe UI", 9),
+        width=8,
+    )
+    num_menu["menu"].config(bg=BTN_BG, fg="#FFFFFF")
+    num_menu.pack(anchor="w", pady=(4, 0))
+
+    right_opt = tk.Frame(extra_frame, bg=BG_COLOR)
+    right_opt.pack(side="right", fill="x", expand=True)
+    tk.Label(
+        right_opt,
+        text="5. Модель Gemini:",
+        bg=BG_COLOR,
+        fg=TEXT_COLOR,
+        font=("Segoe UI", 9, "bold"),
+    ).pack(anchor="w")
+
+    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
+    if cur_model not in models:
+        models.insert(0, cur_model)
+    model_var = tk.StringVar(value=cur_model)
+    model_menu = tk.OptionMenu(right_opt, model_var, *models)
+    model_menu.config(
+        bg=BTN_BG,
+        fg="#FFFFFF",
+        activebackground=BTN_HOVER,
+        activeforeground="#FFFFFF",
+        relief="flat",
+        highlightthickness=0,
+        font=("Segoe UI", 9),
+        width=22,
+    )
+    model_menu["menu"].config(bg=BTN_BG, fg="#FFFFFF")
+    model_menu.pack(anchor="w", pady=(4, 0))
+
+    autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+    tk.Checkbutton(
+        dialog,
+        text="Запускати HVK AI Bar автоматично разом із Windows",
+        variable=autostart_var,
+        bg=BG_COLOR,
+        fg=TEXT_COLOR,
+        selectcolor=BTN_BG,
+        activebackground=BG_COLOR,
+        activeforeground="#FFFFFF",
+        font=("Segoe UI", 9),
+        cursor="hand2",
+    ).pack(anchor="w", padx=20, pady=(10, 0))
+
     status_var = tk.StringVar(value="")
     status_label = tk.Label(
         dialog,
@@ -527,7 +653,7 @@ def show_setup_dialog(current_settings, force_open=False):
         fg=ACCENT_COLOR,
         font=("Segoe UI", 9),
     )
-    status_label.pack(anchor="w", padx=20, pady=(10, 0))
+    status_label.pack(anchor="w", padx=20, pady=(8, 0))
 
     def on_download_best():
         cur_ua = ua_var.get().strip()
@@ -565,7 +691,7 @@ def show_setup_dialog(current_settings, force_open=False):
         threading.Thread(target=worker, daemon=True).start()
 
     btn_row = tk.Frame(dialog, bg=BG_COLOR)
-    btn_row.pack(fill="x", padx=20, pady=(16, 10))
+    btn_row.pack(fill="x", padx=20, pady=(14, 10))
 
     dl_btn = tk.Button(
         btn_row,
@@ -596,10 +722,12 @@ def show_setup_dialog(current_settings, force_open=False):
 
         new_cfg = dict(current_settings)
         new_cfg["gemini_api_key"] = entered_api
+        new_cfg["gemini_model"] = model_var.get().strip()
         new_cfg["ua_dict_path"] = entered_ua
         new_cfg["en_dict_path"] = entered_en
-        new_cfg["num_suggestions"] = "3"
+        new_cfg["num_suggestions"] = num_var.get().strip()
         save_config(new_cfg)
+        set_autostart(autostart_var.get())
         result.update(new_cfg)
         dialog.destroy()
 
@@ -929,11 +1057,12 @@ class SwiftPredictor:
 
 
 def find_hvk_window():
+    target_hwnd = None
     target_rect = None
     kernel32 = ctypes.windll.kernel32
 
     def enum_cb(hwnd, _):
-        nonlocal target_rect
+        nonlocal target_hwnd, target_rect
         if not win32gui.IsWindowVisible(hwnd):
             return
         try:
@@ -954,13 +1083,14 @@ def find_hvk_window():
                         if (rect[2] - rect[0]) > 200 and (
                             rect[3] - rect[1]
                         ) > 80:
+                            target_hwnd = hwnd
                             target_rect = rect
                 kernel32.CloseHandle(h_proc)
         except Exception:
             pass
 
     win32gui.EnumWindows(enum_cb, None)
-    return target_rect
+    return target_hwnd, target_rect
 
 
 class HVKOverlayBar:
@@ -968,14 +1098,24 @@ class HVKOverlayBar:
         self.settings = settings
         self.predictor = predictor
         self.bar_height = int(settings.get("bar_height", "38"))
-        self.num_suggestions = 3
+        self.num_suggestions = max(
+            3, min(5, int(settings.get("num_suggestions", "3")))
+        )
 
         self.context_words = []
         self.current_prefix = ""
         self.current_lang = get_active_language()
+        self.last_fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
+        self.hvk_hwnd = None
+        self.hvk_rect = None
+        self.last_geometry = None
+
         self.state_lock = threading.Lock()
         self.ai_request_id = 0
-        self.listener = None
+        self.kb_listener = None
+        self.mouse_listener = None
+        self.win_event_hook = None
+        self.win_event_cb = None
         self.is_injecting = False
 
         self.root = tk.Tk()
@@ -984,10 +1124,12 @@ class HVKOverlayBar:
         self.root.configure(bg=BG_COLOR)
 
         self.root.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
-        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        self.bar_hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+        ex_style = win32gui.GetWindowLong(
+            self.bar_hwnd, win32con.GWL_EXSTYLE
+        )
         win32gui.SetWindowLong(
-            hwnd,
+            self.bar_hwnd,
             win32con.GWL_EXSTYLE,
             ex_style | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_TOOLWINDOW,
         )
@@ -1002,24 +1144,8 @@ class HVKOverlayBar:
         )
         self.lang_label.pack(side="left", fill="y", padx=(2, 0), pady=3)
 
-        self.buttons = []
-        for i in range(self.num_suggestions):
-            base_bg = BTN_CENTER_BG if i == 1 else BTN_BG
-            btn = tk.Button(
-                self.root,
-                text="",
-                bg=base_bg,
-                fg=TEXT_COLOR,
-                activebackground=BTN_HOVER,
-                activeforeground="#FFFFFF",
-                relief="flat",
-                bd=0,
-                font=("Segoe UI", 11, "bold"),
-                cursor="hand2",
-                command=lambda idx=i: self.on_suggestion_click(idx),
-            )
-            btn.pack(side="left", fill="both", expand=True, padx=2, pady=3)
-            self.buttons.append(btn)
+        self.buttons_frame = tk.Frame(self.root, bg=BG_COLOR)
+        self.buttons_frame.pack(side="left", fill="both", expand=True)
 
         self.close_btn = tk.Button(
             self.root,
@@ -1061,16 +1187,85 @@ class HVKOverlayBar:
         )
         self.settings_btn.pack(side="right", fill="y", padx=(0, 0), pady=3)
 
-        self.current_suggestions = [""] * self.num_suggestions
+        self.buttons = []
+        self.current_suggestions = []
+        self._build_suggestion_buttons()
+
         self.is_visible = False
+        self._install_win_event_hook()
         self._track_hvk_position()
 
+    def _build_suggestion_buttons(self):
+        for btn in self.buttons:
+            btn.destroy()
+        self.buttons = []
+        self.current_suggestions = [""] * self.num_suggestions
+        center_idx = self.num_suggestions // 2
+
+        for i in range(self.num_suggestions):
+            base_bg = BTN_CENTER_BG if i == center_idx else BTN_BG
+            btn = tk.Button(
+                self.buttons_frame,
+                text="",
+                bg=base_bg,
+                fg=TEXT_COLOR,
+                activebackground=BTN_HOVER,
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                font=("Segoe UI", 11, "bold"),
+                cursor="hand2",
+                command=lambda idx=i: self.on_suggestion_click(idx),
+            )
+            btn.pack(side="left", fill="both", expand=True, padx=2, pady=3)
+            self.buttons.append(btn)
+
+    def _install_win_event_hook(self):
+        user32 = ctypes.windll.user32
+
+        def _callback(
+            hHook, event, hwnd, idObject, idChild, dwEventThread, dwmsTime
+        ):
+            if event == EVENT_SYSTEM_FOREGROUND:
+                if hwnd and hwnd != self.bar_hwnd and hwnd != self.hvk_hwnd:
+                    if hwnd != self.last_fg_hwnd:
+                        self.last_fg_hwnd = hwnd
+                        self._reset_context_buffer(clear_history=True)
+            elif event == EVENT_OBJECT_LOCATIONCHANGE:
+                if hwnd and hwnd == self.hvk_hwnd and idObject == 0:
+                    self.root.after_idle(self._sync_position_fast)
+
+        self.win_event_cb = WinEventProcType(_callback)
+        self.win_event_hook = user32.SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            0,
+            self.win_event_cb,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+
+    def _reset_context_buffer(self, clear_history=False):
+        with self.state_lock:
+            self.current_prefix = ""
+            if clear_history:
+                self.context_words.clear()
+            self.ai_request_id += 1
+        self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+
     def exit_app(self):
-        if self.listener:
+        if self.win_event_hook:
             try:
-                self.listener.stop()
+                ctypes.windll.user32.UnhookWinEvent(self.win_event_hook)
             except Exception:
                 pass
+        for listener in (self.kb_listener, self.mouse_listener):
+            if listener:
+                try:
+                    listener.stop()
+                except Exception:
+                    pass
         try:
             self.root.destroy()
         except Exception:
@@ -1080,50 +1275,91 @@ class HVKOverlayBar:
     def reopen_settings(self):
         self.root.withdraw()
         self.is_visible = False
+        self.last_geometry = None
         updated = show_setup_dialog(self.settings, force_open=True)
         self.settings.update(updated)
+        new_num = max(
+            3, min(5, int(self.settings.get("num_suggestions", "3")))
+        )
+        if new_num != self.num_suggestions:
+            self.num_suggestions = new_num
+            self._build_suggestion_buttons()
         self.predictor = SwiftPredictor(
             self.settings.get("ua_dict_path", ""),
             self.settings.get("en_dict_path", ""),
         )
 
+    def _apply_rect_geometry(self, rect):
+        left, top, right, _ = rect
+        width = right - left
+        bar_y = max(0, top - self.bar_height)
+        geom = f"{width}x{self.bar_height}+{left}+{bar_y}"
+        if geom != self.last_geometry:
+            self.root.geometry(geom)
+            self.last_geometry = geom
+        if not self.is_visible:
+            self.root.deiconify()
+            self.is_visible = True
+
+    def _sync_position_fast(self):
+        if self.hvk_hwnd and win32gui.IsWindowVisible(self.hvk_hwnd):
+            try:
+                rect = win32gui.GetWindowRect(self.hvk_hwnd)
+                if (rect[2] - rect[0]) > 200 and (rect[3] - rect[1]) > 80:
+                    self.hvk_rect = rect
+                    self._apply_rect_geometry(rect)
+            except Exception:
+                pass
+
     def _track_hvk_position(self):
+        fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if (
+            fg_hwnd
+            and fg_hwnd != self.bar_hwnd
+            and fg_hwnd != self.hvk_hwnd
+            and fg_hwnd != self.last_fg_hwnd
+        ):
+            self.last_fg_hwnd = fg_hwnd
+            self._reset_context_buffer(clear_history=True)
+
         active_lang = get_active_language()
         if active_lang != self.current_lang:
             self.current_lang = active_lang
             self.lang_label.config(text="UA" if active_lang == "uk" else "EN")
 
-        rect = find_hvk_window()
+        hwnd, rect = find_hvk_window()
+        self.hvk_hwnd = hwnd
+        self.hvk_rect = rect
         if rect:
-            left, top, right, _ = rect
-            width = right - left
-            bar_y = max(0, top - self.bar_height)
-            self.root.geometry(f"{width}x{self.bar_height}+{left}+{bar_y}")
-            if not self.is_visible:
-                self.root.deiconify()
-                self.is_visible = True
+            self._apply_rect_geometry(rect)
         else:
             if self.is_visible:
                 self.root.withdraw()
                 self.is_visible = False
-        self.root.after(100, self._track_hvk_position)
+                self.last_geometry = None
+        self.root.after(35, self._track_hvk_position)
 
     def _arrange_swift_slots(self, ranked_words):
-        slots = ["", "", ""]
-        if len(ranked_words) >= 1:
-            slots[1] = ranked_words[0]
-        if len(ranked_words) >= 2:
-            slots[0] = ranked_words[1]
-        if len(ranked_words) >= 3:
-            slots[2] = ranked_words[2]
+        slots = [""] * self.num_suggestions
+        center = self.num_suggestions // 2
+        order = [center]
+        for offset in range(1, self.num_suggestions):
+            if center - offset >= 0:
+                order.append(center - offset)
+            if center + offset < self.num_suggestions:
+                order.append(center + offset)
+        for rank_idx, slot_idx in enumerate(order):
+            if rank_idx < len(ranked_words):
+                slots[slot_idx] = ranked_words[rank_idx]
         return slots
 
     def update_buttons(self, ranked_words, is_ai=False):
         slots = self._arrange_swift_slots(ranked_words)
+        center = self.num_suggestions // 2
         for i in range(self.num_suggestions):
             word = slots[i]
             self.current_suggestions[i] = word
-            if i == 1 and word:
+            if i == center and word:
                 fg_color = ACCENT_COLOR
             else:
                 fg_color = ACCENT_COLOR if is_ai else TEXT_COLOR
@@ -1271,6 +1507,26 @@ class HVKOverlayBar:
 
         self._trigger_next_word_prediction(recent_snapshot, req_id, lang)
 
+    def _is_point_in_hvk_or_bar(self, x, y):
+        if self.hvk_rect:
+            l, t, r, b = self.hvk_rect
+            if l <= x <= r and t <= y <= b:
+                return True
+        if self.is_visible and self.bar_hwnd:
+            try:
+                l, t, r, b = win32gui.GetWindowRect(self.bar_hwnd)
+                if l <= x <= r and t <= y <= b:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def on_mouse_click(self, x, y, button, pressed):
+        if not pressed:
+            return
+        if not self._is_point_in_hvk_or_bar(x, y):
+            self._reset_context_buffer(clear_history=True)
+
     @staticmethod
     def _extract_char_from_key(key):
         ch = getattr(key, "char", None)
@@ -1329,6 +1585,23 @@ class HVKOverlayBar:
         if self.is_injecting:
             return
 
+        nav_keys = (
+            keyboard.Key.left,
+            keyboard.Key.right,
+            keyboard.Key.up,
+            keyboard.Key.down,
+            keyboard.Key.home,
+            keyboard.Key.end,
+            keyboard.Key.page_up,
+            keyboard.Key.page_down,
+            keyboard.Key.esc,
+            keyboard.Key.tab,
+            keyboard.Key.delete,
+        )
+        if key in nav_keys:
+            self._reset_context_buffer(clear_history=False)
+            return
+
         if key == keyboard.Key.backspace:
             with self.state_lock:
                 if self.current_prefix:
@@ -1385,9 +1658,14 @@ class HVKOverlayBar:
             )
 
     def run(self):
-        self.listener = keyboard.Listener(on_press=self.on_key_press)
-        self.listener.daemon = True
-        self.listener.start()
+        self.kb_listener = keyboard.Listener(on_press=self.on_key_press)
+        self.kb_listener.daemon = True
+        self.kb_listener.start()
+
+        self.mouse_listener = mouse.Listener(on_click=self.on_mouse_click)
+        self.mouse_listener.daemon = True
+        self.mouse_listener.start()
+
         self.root.mainloop()
 
 
