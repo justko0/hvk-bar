@@ -127,8 +127,6 @@ def paste_text_instantly(text_to_paste, backspace_count=0):
     for ch in text_to_paste:
         code = ord(ch)
         if code > 0xFFFF:
-            for unit in ch.encode("utf-16-le"):
-                pass
             high = 0xD800 + ((code - 0x10000) >> 10)
             low = 0xDC00 + ((code - 0x10000) & 0x3FF)
             for surrogate in (chr(high), chr(low)):
@@ -381,6 +379,7 @@ class SmartPredictor:
 
         self.words_freq = {"uk": {}, "en": {}}
         self.prefix_index = {"uk": {}, "en": {}}
+        self.bigrams = {}
         self._init_db(storage_dir)
 
     @staticmethod
@@ -431,13 +430,20 @@ class SmartPredictor:
         conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
         c.execute("CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER)")
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS word_pairs (prev_word TEXT, next_word TEXT, freq INTEGER, PRIMARY KEY (prev_word, next_word))"
+        )
         c.execute("SELECT word, freq FROM user_words")
         for w, f in c.fetchall():
             if w and len(w) >= 2:
                 self._add_word_to_memory(w, f)
+        c.execute("SELECT prev_word, next_word, freq FROM word_pairs")
+        for pw, nw, f in c.fetchall():
+            if pw and nw:
+                self.bigrams.setdefault(pw.lower(), {})[nw.lower()] = f
         conn.close()
 
-    def learn_word(self, word):
+    def learn_word(self, word, prev_word=None):
         clean = re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", word)
         if len(clean) < 2 or len(clean) > 35:
             return
@@ -446,19 +452,46 @@ class SmartPredictor:
         current_freq = self.words_freq[lang][w_low][1] if w_low in self.words_freq[lang] else 10
         new_freq = current_freq + 50
         self._add_word_to_memory(w_low, new_freq)
+
+        pair_to_save = None
+        if prev_word:
+            clean_prev = re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", prev_word).lower()
+            if len(clean_prev) >= 2 and clean_prev != w_low:
+                pair_dict = self.bigrams.setdefault(clean_prev, {})
+                pair_freq = pair_dict.get(w_low, 0) + 1
+                pair_dict[w_low] = pair_freq
+                pair_to_save = (clean_prev, w_low, pair_freq)
+
         threading.Thread(
-            target=self._save_to_db, args=(w_low, new_freq), daemon=True
+            target=self._save_to_db, args=(w_low, new_freq, pair_to_save), daemon=True
         ).start()
 
-    def _save_to_db(self, word, freq):
+    def _save_to_db(self, word, freq, pair_to_save=None):
         conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
         c.execute(
             "INSERT INTO user_words (word, freq) VALUES (?, ?) ON CONFLICT(word) DO UPDATE SET freq = ?",
             (word, freq, freq),
         )
+        if pair_to_save:
+            pw, nw, pf = pair_to_save
+            c.execute(
+                "INSERT INTO word_pairs (prev_word, next_word, freq) VALUES (?, ?, ?) "
+                "ON CONFLICT(prev_word, next_word) DO UPDATE SET freq = ?",
+                (pw, nw, pf, pf),
+            )
         conn.commit()
         conn.close()
+
+    def get_local_next_words(self, prev_word, limit=2):
+        if not prev_word:
+            return []
+        clean_prev = re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", prev_word).lower()
+        pair_dict = self.bigrams.get(clean_prev, {})
+        if not pair_dict:
+            return []
+        sorted_pairs = sorted(pair_dict.items(), key=lambda x: x[1], reverse=True)
+        return [w for w, _ in sorted_pairs[:limit]]
 
     @staticmethod
     def _damerau_levenshtein(s1, s2):
@@ -709,41 +742,80 @@ class HVKOverlayBar:
             self.current_suggestions[i] = word
             self.buttons[i].config(text=word, fg=color)
 
-    def fetch_ai_next_words(self, recent_words, req_id, lang):
+    def fetch_ai_next_words(self, recent_words, req_id, lang, local_seed=None):
+        local_seed = list(local_seed) if local_seed else []
         api_key = self.settings.get("gemini_api_key", "").strip()
-        model = self.settings.get("gemini_model", "gemini-2.5-flash")
+        model = self.settings.get("gemini_model", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+
         if not recent_words or not api_key:
             with self.state_lock:
                 if req_id == self.ai_request_id and self.current_prefix == "":
-                    self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+                    self.root.after(0, lambda: self.update_buttons(local_seed, is_ai=bool(local_seed)))
             return
 
         lang_name = "українською мовою" if lang == "uk" else "англійською мовою (English)"
         phrase = " ".join(recent_words[-10:])
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         prompt = (
-            f"Ти підказка слів на екранній клавіатурі. Користувач щойно написав: «{phrase}».\n"
-            f"Запропонуй рівно {self.num_suggestions} найбільш імовірних НАСТУПНИХ слова виключно {lang_name}, "
-            f"які логічно продовжать цю фразу (з правильним відмінком і родом).\n"
-            f"Виведи ТІЛЬКИ {self.num_suggestions} слів через кому, без лапок, крапок і пояснень."
+            f"Ти підказка наступного слова для клавіатури. Користувач щойно написав: «{phrase}».\n"
+            f"Запропонуй {self.num_suggestions} різних, найбільш природних НАСТУПНИХ слів виключно {lang_name}, "
+            f"які продовжують фразу в різних поширених контекстах (наприклад, для «привіт» -> як, що, друже, радий).\n"
+            f"Відповідай ТІЛЬКИ списком з {self.num_suggestions} слів через кому, без лапок, нумерації та пояснень."
         )
+        gen_cfg = {"temperature": 0.4, "maxOutputTokens": 120}
+        if "2.5" in model:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 40},
+            "generationConfig": gen_cfg,
         }
-        words = []
+        ai_words = []
         try:
-            resp = requests.post(url, json=payload, timeout=5)
+            resp = requests.post(url, json=payload, timeout=6)
             if resp.status_code == 200:
-                raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = [re.sub(r"[^\w'-]", "", w.strip()) for w in raw.split(",")]
-                words = [w for w in parsed if w][:self.num_suggestions]
+                data = resp.json()
+                candidates = data.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    raw = " ".join(p.get("text", "") for p in parts)
+                    parsed = [re.sub(r"[^\w'-]", "", w.strip()) for w in re.split(r"[,;\n]+", raw)]
+                    ai_words = [w.lower() for w in parsed if len(w) >= 1]
         except Exception:
-            words = []
+            ai_words = []
+
+        merged = []
+        seen = set()
+        for w in local_seed + ai_words:
+            w_low = w.lower()
+            if w_low and w_low not in seen:
+                merged.append(w_low)
+                seen.add(w_low)
+            if len(merged) >= self.num_suggestions:
+                break
 
         with self.state_lock:
             if req_id == self.ai_request_id and self.current_prefix == "":
-                self.root.after(0, lambda: self.update_buttons(words, is_ai=bool(words)))
+                self.root.after(0, lambda: self.update_buttons(merged, is_ai=bool(merged)))
+
+    def _trigger_next_word_prediction(self, recent_snapshot, req_id, lang):
+        last_word = recent_snapshot[-1] if recent_snapshot else ""
+        local_next = self.predictor.get_local_next_words(last_word, limit=max(1, self.num_suggestions // 2))
+        api_key = self.settings.get("gemini_api_key", "").strip()
+
+        if local_next:
+            self.root.after(0, lambda: self.update_buttons(local_next, is_ai=True))
+        elif api_key:
+            self.root.after(0, lambda: self.update_buttons(["..."], is_ai=True))
+        else:
+            self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+
+        if api_key and recent_snapshot:
+            threading.Thread(
+                target=self.fetch_ai_next_words,
+                args=(recent_snapshot, req_id, lang, local_next),
+                daemon=True,
+            ).start()
 
     def on_suggestion_click(self, idx):
         chosen = self.current_suggestions[idx]
@@ -752,6 +824,7 @@ class HVKOverlayBar:
         lang = self.predictor._detect_word_lang(chosen)
         with self.state_lock:
             typed = self.current_prefix
+            prev_word = self.context_words[-1] if self.context_words else None
             self.current_prefix = ""
             self.context_words.append(chosen)
             if len(self.context_words) > 15:
@@ -760,7 +833,7 @@ class HVKOverlayBar:
             req_id = self.ai_request_id
             recent_snapshot = list(self.context_words)
 
-        self.predictor.learn_word(chosen)
+        self.predictor.learn_word(chosen, prev_word=prev_word)
 
         self.is_injecting = True
         try:
@@ -772,16 +845,7 @@ class HVKOverlayBar:
         finally:
             self.root.after(60, lambda: setattr(self, "is_injecting", False))
 
-        api_key = self.settings.get("gemini_api_key", "").strip()
-        if api_key:
-            self.update_buttons(["..."], is_ai=True)
-            threading.Thread(
-                target=self.fetch_ai_next_words,
-                args=(recent_snapshot, req_id, lang),
-                daemon=True,
-            ).start()
-        else:
-            self.update_buttons([], is_ai=False)
+        self._trigger_next_word_prediction(recent_snapshot, req_id, lang)
 
     @staticmethod
     def _extract_char_from_key(key):
@@ -810,6 +874,7 @@ class HVKOverlayBar:
     def _commit_word(self, finished_word, trigger_ai=True):
         with self.state_lock:
             self.current_prefix = ""
+            prev_word = self.context_words[-1] if self.context_words else None
             if finished_word:
                 self.context_words.append(finished_word)
                 if len(self.context_words) > 15:
@@ -819,17 +884,13 @@ class HVKOverlayBar:
             recent_snapshot = list(self.context_words)
 
         if finished_word:
-            self.predictor.learn_word(finished_word)
+            self.predictor.learn_word(finished_word, prev_word=prev_word)
 
-        api_key = self.settings.get("gemini_api_key", "").strip()
-        if trigger_ai and recent_snapshot and api_key:
+        if trigger_ai and recent_snapshot:
             lang = self.predictor._detect_word_lang(recent_snapshot[-1])
-            self.root.after(0, lambda: self.update_buttons(["..."], is_ai=True))
-            threading.Thread(
-                target=self.fetch_ai_next_words,
-                args=(recent_snapshot, req_id, lang),
-                daemon=True,
-            ).start()
+            self._trigger_next_word_prediction(recent_snapshot, req_id, lang)
+        elif not trigger_ai:
+            pass
         else:
             self.root.after(0, lambda: self.update_buttons([], is_ai=False))
 
