@@ -256,6 +256,7 @@ INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 VK_BACK = 0x08
+VK_PACKET = 0xE7
 
 EVENT_SYSTEM_FOREGROUND = 0x0003
 EVENT_OBJECT_LOCATIONCHANGE = 0x800B
@@ -712,7 +713,6 @@ def build_uk_scores(progress_cb=None):
             else:
                 continue
         else:
-            # без ВЕСУМ суворіший поріг, щоб не пропустити сміття
             if cnt < 10:
                 continue
             bonus = 0
@@ -757,7 +757,6 @@ def build_en_scores(progress_cb=None):
         scores[w] = max(scores.get(w, 0), _weight(cnt, top) + bonus)
         if len(scores) >= EN_MAX_WORDS:
             break
-    # слова зі списку Google, яких немає в субтитрах (формальна лексика)
     for rank, w in enumerate(google):
         if w not in scores:
             scores[w] = 40 + max(0, 200 - rank // 50)
@@ -844,8 +843,6 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
         progress_cb("Формування бази контексту...")
     _seed_context_db(os.path.join(target_dir, "hvk_context_memory.db"))
 
-    # Корпус речень - необов'язковий: без нього все працює, просто з меншою
-    # «попередньою освітою» у передбаченні фраз.
     try:
         if progress_cb:
             progress_cb("Корпус: завантаження речень (Tatoeba)...")
@@ -993,7 +990,7 @@ def build_corpus_db(db_path, sentences_by_lang, progress_cb=None):
         )
         conn.commit()
         rows = conn.execute("SELECT COUNT(*) FROM corpus").fetchone()[0]
-        conn.execute("VACUUM")  # без цього видалені рядки лишають файл величезним
+        conn.execute("VACUUM")
     finally:
         conn.close()
     if rows == 0:
@@ -1029,7 +1026,7 @@ def import_text_into_db(db_path, text, max_chars=20_000_000):
                     break
                 key = (" ".join(seq[i - n:i]), w)
                 ng[key] = ng.get(key, 0) + NG_IMPORT_INC
-        if len(ng) > 1_500_000:  # не даємо розростатись: прибираємо одиничні
+        if len(ng) > 1_500_000:
             ng = {k: v for k, v in ng.items() if v > NG_IMPORT_INC}
     word_rows = [
         (w, LEARN_NEW_FREQ + min(c, 40) * 10)
@@ -1163,7 +1160,7 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
     result = {}
     cancelled = {"flag": False}
     msgs = queue.Queue()
-    busy = {"n": 0}  # скільки фонових операцій зараз виконується
+    busy = {"n": 0}
 
     def on_close():
         if busy["n"]:
@@ -1297,7 +1294,7 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
             try:
                 res = download_and_build_best_dict(
                     target_dir,
-                    progress_cb=lambda m: msgs.put(lambda: status_var.set(m)),
+                    progress_cb=lambda m: msgs.put(lambda msg=m: status_var.set(msg)),
                 )
 
                 def on_done():
@@ -1324,7 +1321,7 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
                 msgs.put(on_done)
             except Exception as err:
                 log.exception("dictionary download failed")
-                err_text = str(err)  # `err` зникає після блоку except
+                err_text = str(err)
 
                 def on_err():
                     status_var.set(f"Помилка: {err_text}")
@@ -1527,7 +1524,6 @@ class SwiftPredictor:
             return raw.decode("utf-8-sig")
         except UnicodeDecodeError as err:
             if err.start >= len(raw) - 4:
-                # файл обрізано посеред символу - це все ще UTF-8
                 return raw[: err.start].decode("utf-8-sig", errors="replace")
             return raw.decode("cp1251", errors="replace")
 
@@ -1581,8 +1577,6 @@ class SwiftPredictor:
         try:
             self._load_db()
         except sqlite3.OperationalError:
-            # «database is locked», «unable to open» - файл не псуємо і не
-            # перейменовуємо, просто працюємо без збереження
             log.exception("user database unavailable; running without saving")
             self.db_path = ":memory:"
             self._load_db()
@@ -1678,7 +1672,6 @@ class SwiftPredictor:
         if not os.path.isfile(self.corpus_path):
             return
         try:
-            # лише SELECT-и; під self.lock, тому одне з'єднання на кілька потоків безпечне
             conn = sqlite3.connect(self.corpus_path, check_same_thread=False)
             conn.execute("SELECT 1 FROM corpus_tot LIMIT 1")
             self.corpus_conn = conn
@@ -2188,6 +2181,7 @@ class HVKOverlayBar:
         self.auto_space = False
         self.last_raw_word = ""
         self.reopened = ""
+        self._last_packet_scan = 0
         self.ui_q = queue.SimpleQueue()
         self.http = requests.Session()
         self._ai_cache = {}
@@ -2303,7 +2297,7 @@ class HVKOverlayBar:
         self._build_suggestion_buttons()
 
         self.is_visible = False
-        self.root.withdraw()  # з'явиться, коли знайдемо вікно HVK
+        self.root.withdraw()
         self._job = None
         self._job_lock = threading.Lock()
         self._job_evt = threading.Event()
@@ -2488,7 +2482,7 @@ class HVKOverlayBar:
         width = right - left
         bar_y = top - self.bar_height
         if bar_y < 0:
-            bar_y = bottom  # місця зверху немає - ставимо під клавіатурою
+            bar_y = bottom
         geom = f"{width}x{self.bar_height}+{left}+{bar_y}"
         if geom != self.last_geometry:
             self.root.geometry(geom)
@@ -2586,7 +2580,7 @@ class HVKOverlayBar:
         if not words or not api_key or needed <= 0:
             return
 
-        time.sleep(0.3)  # debounce: швидкий набір не засипає API запитами
+        time.sleep(0.3)
         if req_id != self.ai_request_id:
             return
 
@@ -2609,8 +2603,6 @@ class HVKOverlayBar:
             )
             gen_cfg = {"temperature": 0.3, "maxOutputTokens": 100}
             if "2.5-pro" in model:
-                # Pro не вміє вимикати «роздуми» (мінімум 128 токенів),
-                # а вони входять у maxOutputTokens
                 gen_cfg["maxOutputTokens"] = 600
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 128}
             elif "2.5" in model:
@@ -2678,7 +2670,6 @@ class HVKOverlayBar:
         has_key = bool(self.settings.get("gemini_api_key", "").strip())
         local = self.predictor.predict_next(snapshot, limit=n)
         if len(local) < n and not has_key:
-            # без Gemini порожні кнопки заповнюємо найчастішими словами
             last = next((t for t in reversed(snapshot) if t != BOS), "")
             lang = detect_word_lang(last) if last else self.current_lang
             local = local + self.predictor.top_words(
@@ -2762,8 +2753,8 @@ class HVKOverlayBar:
             self.root.after(80, lambda: setattr(self, "is_injecting", False))
 
         self._submit(
-                lambda s=snapshot, r=req_id: self._trigger_next_word_prediction(s, r)
-            )
+            lambda s=snapshot, r=req_id: self._trigger_next_word_prediction(s, r)
+        )
 
     def on_suggestion_rightclick(self, idx):
         chosen = self.current_suggestions[idx]
@@ -2801,13 +2792,19 @@ class HVKOverlayBar:
         if not self._is_point_in_hvk_or_bar(x, y):
             self._reset_context_buffer(clear_history=True)
 
-    @staticmethod
-    def _extract_char_from_key(key):
+    def _extract_char_from_key(self, key):
         ch = getattr(key, "char", None)
         if ch and ord(ch) >= 32:
             return ch
         vk = getattr(key, "vk", None)
         if not vk:
+            return ""
+        # Hot Virtual Keyboard надсилає символи через VK_PACKET (0xE7) із UTF-16 у scanCode
+        if vk == VK_PACKET:
+            scan = self._last_packet_scan
+            self._last_packet_scan = 0
+            if scan >= 32:
+                return chr(scan)
             return ""
         user32 = _u32()
         hwnd = user32.GetForegroundWindow()
@@ -2828,7 +2825,7 @@ class HVKOverlayBar:
 
     def _show_prefix_matches(self, prefix, ctx):
         if self.current_prefix != prefix:
-            return  # користувач уже набрав далі
+            return
         cap_start = bool(ctx) and ctx[-1] == BOS
         matches = self.predictor.get_prefix_matches(
             prefix,
@@ -2881,7 +2878,6 @@ class HVKOverlayBar:
                     and self.context_words
                     and self.context_words[-1] != BOS
                 ):
-                    # як у SwiftKey: Backspace після пробілу знову відкриває слово
                     popped = self.context_words.pop()
                     self.reopened = popped
                     raw = self.last_raw_word
@@ -2938,8 +2934,14 @@ class HVKOverlayBar:
         self._commit_word(word, "other")
 
     def run(self):
+        def _win32_filter(msg, data):
+            if data.vkCode == VK_PACKET and msg in (0x0100, 0x0104):
+                self._last_packet_scan = data.scanCode
+            return True
+
         self.kb_listener = keyboard.Listener(
-            on_press=self.on_key_press
+            on_press=self.on_key_press,
+            win32_event_filter=_win32_filter,
         )
         self.kb_listener.daemon = True
         self.kb_listener.start()
