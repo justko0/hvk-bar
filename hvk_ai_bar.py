@@ -1,11 +1,15 @@
+import bisect
 import configparser
 import ctypes
 from ctypes import wintypes
+import heapq
 import os
+import queue
 import re
 import sqlite3
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import winreg
@@ -31,6 +35,7 @@ BTN_HOVER = "#3E3E42"
 CLOSE_HOVER = "#C42B1C"
 TEXT_COLOR = "#F3F3F3"
 ACCENT_COLOR = "#4FC3F7"
+AI_COLOR = "#C792EA"
 HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
 
 FREQ_URL = (
@@ -44,6 +49,30 @@ VESUM_URL = (
 
 UK_WORD_RE = re.compile(r"^[а-яіїєґ][а-яіїєґ'-]{1,34}$")
 BAD_CHARS_RE = re.compile(r"[ыэъёЫЭЪЁ0-9]")
+DIC_WORD_RE = re.compile(r"^[a-zа-яіїєґ][a-zа-яіїєґ'-]*$")
+WORD_CHAR_RE = re.compile(r"[а-яіїєґА-ЯІЇЄҐa-zA-Z'’ʼ-]")
+APOS_TABLE = str.maketrans({"’": "'", "ʼ": "'", "`": "'"})
+
+BOS = "<s>"
+NG_USER_INC = 5
+NG_STARTER = 8
+LEARN_NEW_FREQ = 60
+LEARN_BOOST = 40
+MAX_NGRAMS = 300000
+CONTEXT_LIMIT = 30
+SENT_END = ".!?"
+MID_PUNCT = ",;:"
+
+DEFAULTS = {
+    "gemini_api_key": "",
+    "gemini_model": "gemini-2.5-flash",
+    "ua_dict_path": "",
+    "en_dict_path": "",
+    "bar_height": "38",
+    "num_suggestions": "3",
+    "learn_enabled": "1",
+    "smart_punct": "1",
+}
 
 STARTER_PHRASES = [
     "привіт як справи",
@@ -159,6 +188,9 @@ class INPUT(ctypes.Structure):
     ]
 
 
+# ----------------------------------------------------------------------------
+# Допоміжні функції
+# ----------------------------------------------------------------------------
 def _make_vk_input(vk, flags=0):
     inp = INPUT()
     inp.type = INPUT_KEYBOARD
@@ -179,6 +211,23 @@ def _make_unicode_input(ch, flags=0):
     inp.union.ki.time = 0
     inp.union.ki.dwExtraInfo = 0
     return inp
+
+
+def clean_token(word):
+    """Нормалізує слово: нижній регістр, єдиний апостроф, без сміття."""
+    if word == BOS:
+        return BOS
+    w = word.translate(APOS_TABLE).lower()
+    w = re.sub(r"[^а-яіїєґa-z'-]", "", w)
+    return w.strip("'-")
+
+
+def detect_word_lang(word):
+    return "uk" if re.search(r"[а-яА-ЯіІїЇєЄґҐ]", word) else "en"
+
+
+def cap_first(text):
+    return text[:1].upper() + text[1:] if text else text
 
 
 def is_autostart_enabled():
@@ -219,10 +268,7 @@ def get_active_language():
         hwnd = user32.GetForegroundWindow()
         thread_id = user32.GetWindowThreadProcessId(hwnd, None)
         klid = user32.GetKeyboardLayout(thread_id)
-        lang_id = klid & 0xFFFF
-        if lang_id == 0x0422:
-            return "uk"
-        return "en"
+        return "uk" if (klid & 0xFFFF) == 0x0422 else "en"
     except Exception:
         return "uk"
 
@@ -247,9 +293,78 @@ def paste_text_instantly(text_to_paste, backspace_count=0):
 
     if not events:
         return
-
     arr = (INPUT * len(events))(*events)
     ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+
+
+# ----------------------------------------------------------------------------
+# Конфіг і база
+# ----------------------------------------------------------------------------
+def load_config():
+    data = dict(DEFAULTS)
+    cfg = configparser.ConfigParser()
+    if os.path.exists(CONFIG_PATH):
+        try:
+            cfg.read(CONFIG_PATH, encoding="utf-8")
+            if "SETTINGS" in cfg:
+                data.update(dict(cfg["SETTINGS"]))
+        except Exception:
+            pass
+    try:
+        n = int(data.get("num_suggestions", "3"))
+        data["num_suggestions"] = str(max(3, min(5, n)))
+    except ValueError:
+        data["num_suggestions"] = "3"
+    return data
+
+
+def save_config(settings_dict):
+    cfg = configparser.ConfigParser()
+    cfg["SETTINGS"] = {k: str(v) for k, v in settings_dict.items()}
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        cfg.write(f)
+
+
+def resolve_db_path(ua_dict_path, en_dict_path):
+    ref_path = ua_dict_path or en_dict_path
+    if ref_path and os.path.isdir(os.path.dirname(ref_path)):
+        storage_dir = os.path.dirname(ref_path)
+    else:
+        storage_dir = BASE_DIR
+    return os.path.join(storage_dir, "hvk_context_memory.db")
+
+
+def init_schema(conn):
+    c = conn.cursor()
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS user_words "
+        "(word TEXT PRIMARY KEY, freq INTEGER)"
+    )
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS ngrams "
+        "(ctx TEXT, next TEXT, freq INTEGER, PRIMARY KEY (ctx, next))"
+    )
+    conn.commit()
+
+
+def clear_learned_memory(ua_dict_path, en_dict_path):
+    db_path = resolve_db_path(ua_dict_path, en_dict_path)
+    if not os.path.exists(db_path):
+        return
+    conn = sqlite3.connect(db_path)
+    try:
+        init_schema(conn)
+        conn.execute("DELETE FROM user_words")
+        conn.execute("DELETE FROM ngrams")
+        for old in ("word_pairs", "word_trigrams"):
+            try:
+                conn.execute(f"DELETE FROM {old}")
+            except sqlite3.Error:
+                pass
+        conn.commit()
+        conn.execute("VACUUM")
+    finally:
+        conn.close()
 
 
 def download_and_build_best_dict(target_dir, progress_cb=None):
@@ -289,18 +404,10 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
             raw_count = int(parts[1])
         except ValueError:
             continue
-
         if raw_count < 3:
             continue
-
-        is_verified = (
-            (not vesum_valid)
-            or (word in vesum_valid)
-            or (raw_count >= 25)
-        )
-        if not is_verified:
+        if vesum_valid and word not in vesum_valid and raw_count < 25:
             continue
-
         weight = min(5000, max(5, int(raw_count ** 0.55) * 3))
         if word in vesum_valid:
             weight += 15
@@ -316,281 +423,90 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
         progress_cb("Формування бази контексту...")
 
     conn = sqlite3.connect(db_path)
+    init_schema(conn)
     c = conn.cursor()
-    c.execute(
-        "CREATE TABLE IF NOT EXISTS user_words "
-        "(word TEXT PRIMARY KEY, freq INTEGER)"
-    )
-    c.execute(
-        "CREATE TABLE IF NOT EXISTS word_pairs "
-        "(prev_word TEXT, next_word TEXT, freq INTEGER, "
-        "PRIMARY KEY (prev_word, next_word))"
-    )
-    c.execute(
-        "CREATE TABLE IF NOT EXISTS word_trigrams "
-        "(w1 TEXT, w2 TEXT, w3 TEXT, freq INTEGER, "
-        "PRIMARY KEY (w1, w2, w3))"
-    )
+
+    word_rows = []
+    ngram_rows = {}
+    for phrase in STARTER_PHRASES:
+        tokens = [BOS] + re.findall(r"[а-яіїєґ'-]{2,35}", phrase.lower())
+        for i in range(1, len(tokens)):
+            w = tokens[i]
+            word_rows.append((w, 300))
+            for n in (1, 2, 3):
+                if i - n < 0:
+                    break
+                key = (" ".join(tokens[i - n:i]), w)
+                ngram_rows[key] = ngram_rows.get(key, 0) + NG_STARTER
 
     c.executemany(
         "INSERT INTO user_words (word, freq) VALUES (?, ?) "
-        "ON CONFLICT(word) DO UPDATE SET freq = MAX(freq, ?)",
-        [(w, f, f) for w, f in word_scores.items()],
+        "ON CONFLICT(word) DO UPDATE SET freq = MAX(freq, excluded.freq)",
+        word_rows,
     )
-
-    for phrase in STARTER_PHRASES:
-        tokens = re.findall(r"[а-яіїєґ'-]{2,35}", phrase.lower())
-        for i, w in enumerate(tokens):
-            c.execute(
-                "INSERT INTO user_words (word, freq) VALUES (?, 300) "
-                "ON CONFLICT(word) DO UPDATE SET freq = freq + 100",
-                (w,),
-            )
-            if i >= 1 and tokens[i - 1] != w:
-                c.execute(
-                    "INSERT INTO word_pairs "
-                    "(prev_word, next_word, freq) VALUES (?, ?, 8) "
-                    "ON CONFLICT(prev_word, next_word) "
-                    "DO UPDATE SET freq = freq + 8",
-                    (tokens[i - 1], w),
-                )
-            if i >= 2 and not (tokens[i - 2] == tokens[i - 1] == w):
-                c.execute(
-                    "INSERT INTO word_trigrams "
-                    "(w1, w2, w3, freq) VALUES (?, ?, ?, 8) "
-                    "ON CONFLICT(w1, w2, w3) "
-                    "DO UPDATE SET freq = freq + 8",
-                    (tokens[i - 2], tokens[i - 1], w),
-                )
-
+    c.executemany(
+        "INSERT INTO ngrams (ctx, next, freq) VALUES (?, ?, ?) "
+        "ON CONFLICT(ctx, next) DO UPDATE SET freq = MAX(freq, excluded.freq)",
+        [(k[0], k[1], f) for k, f in ngram_rows.items()],
+    )
     conn.commit()
     conn.close()
 
     sorted_words = sorted(word_scores.items(), key=lambda x: (-x[1], x[0]))
     with open(custom_dic_path, "w", encoding="utf-8") as f:
-        for w, _ in sorted_words:
-            f.write(w + "\n")
+        for w, weight in sorted_words:
+            f.write(f"{w}\t{weight}\n")
 
     return custom_dic_path, len(word_scores)
 
 
-def load_config():
-    cfg = configparser.ConfigParser()
-    if os.path.exists(CONFIG_PATH):
-        cfg.read(CONFIG_PATH, encoding="utf-8")
-        if "SETTINGS" in cfg:
-            data = dict(cfg["SETTINGS"])
-            try:
-                n = int(data.get("num_suggestions", "3"))
-                data["num_suggestions"] = str(max(3, min(5, n)))
-            except ValueError:
-                data["num_suggestions"] = "3"
-            return data
-    return {
-        "gemini_api_key": "",
-        "gemini_model": "gemini-2.5-flash",
-        "ua_dict_path": "",
-        "en_dict_path": "",
-        "bar_height": "38",
-        "num_suggestions": "3",
-    }
+# ----------------------------------------------------------------------------
+# Діалог налаштувань
+# ----------------------------------------------------------------------------
+def _label(parent, text, size=10, pady=(12, 4)):
+    tk.Label(
+        parent,
+        text=text,
+        bg=BG_COLOR,
+        fg=TEXT_COLOR,
+        font=("Segoe UI", size, "bold"),
+    ).pack(anchor="w", padx=20, pady=pady)
 
 
-def save_config(settings_dict):
-    cfg = configparser.ConfigParser()
-    cfg["SETTINGS"] = settings_dict
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        cfg.write(f)
-
-
-def show_setup_dialog(current_settings, force_open=False):
-    api_key = current_settings.get("gemini_api_key", "").strip()
-    ua_path = current_settings.get("ua_dict_path", "").strip()
-    en_path = current_settings.get("en_dict_path", "").strip()
-    cur_model = current_settings.get("gemini_model", "gemini-2.5-flash").strip()
-    cur_num = current_settings.get("num_suggestions", "3").strip()
-
-    has_valid_dict = (
-        (ua_path and os.path.isfile(ua_path))
-        or (en_path and os.path.isfile(en_path))
+def _flat_button(parent, text, command, fg=ACCENT_COLOR, padx=10):
+    return tk.Button(
+        parent,
+        text=text,
+        command=command,
+        bg=BTN_BG,
+        fg=fg,
+        activebackground=BTN_HOVER,
+        activeforeground="#FFFFFF",
+        relief="flat",
+        font=("Segoe UI", 9, "bold"),
+        padx=padx,
+        cursor="hand2",
     )
-    if not force_open and api_key and has_valid_dict:
-        return current_settings
 
-    dialog = tk.Tk()
-    dialog.title("Налаштування HVK AI Bar")
-    dialog.geometry("560x485")
-    dialog.resizable(False, False)
-    dialog.configure(bg=BG_COLOR)
-    dialog.attributes("-topmost", True)
 
-    dialog.update_idletasks()
-    x = (dialog.winfo_screenwidth() // 2) - 280
-    y = (dialog.winfo_screenheight() // 2) - 242
-    dialog.geometry(f"+{x}+{y}")
-
-    result = {}
-    cancelled = {"flag": False}
-
-    def on_close():
-        cancelled["flag"] = True
-        dialog.destroy()
-
-    dialog.protocol("WM_DELETE_WINDOW", on_close)
-
-    tk.Label(
-        dialog,
-        text="1. Google Gemini API ключ:",
-        bg=BG_COLOR,
-        fg=TEXT_COLOR,
-        font=("Segoe UI", 10, "bold"),
-    ).pack(anchor="w", padx=20, pady=(14, 4))
-
-    api_frame = tk.Frame(dialog, bg=BG_COLOR)
-    api_frame.pack(fill="x", padx=20)
-
-    api_var = tk.StringVar(value=api_key)
+def _entry_row(parent, var, btn_text, btn_cmd):
+    row = tk.Frame(parent, bg=BG_COLOR)
+    row.pack(fill="x", padx=20)
     tk.Entry(
-        api_frame,
-        textvariable=api_var,
+        row,
+        textvariable=var,
         bg=BTN_BG,
         fg="#FFFFFF",
         insertbackground="#FFFFFF",
         relief="flat",
         font=("Segoe UI", 10),
     ).pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+    _flat_button(row, btn_text, btn_cmd).pack(side="right", ipady=3)
 
-    def paste_api():
-        try:
-            api_var.set(dialog.clipboard_get().strip())
-        except Exception:
-            pass
 
-    tk.Button(
-        api_frame,
-        text="Вставити",
-        command=paste_api,
-        bg=BTN_BG,
-        fg=ACCENT_COLOR,
-        activebackground=BTN_HOVER,
-        activeforeground="#FFFFFF",
-        relief="flat",
-        font=("Segoe UI", 9, "bold"),
-        padx=12,
-        cursor="hand2",
-    ).pack(side="right", ipady=3)
-
-    tk.Label(
-        dialog,
-        text="2. Український словник (ua.dic):",
-        bg=BG_COLOR,
-        fg=TEXT_COLOR,
-        font=("Segoe UI", 10, "bold"),
-    ).pack(anchor="w", padx=20, pady=(12, 4))
-
-    ua_frame = tk.Frame(dialog, bg=BG_COLOR)
-    ua_frame.pack(fill="x", padx=20)
-
-    ua_var = tk.StringVar(value=ua_path)
-    tk.Entry(
-        ua_frame,
-        textvariable=ua_var,
-        bg=BTN_BG,
-        fg="#FFFFFF",
-        insertbackground="#FFFFFF",
-        relief="flat",
-        font=("Segoe UI", 10),
-    ).pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
-
-    def browse_ua():
-        file_path = filedialog.askopenfilename(
-            title="Оберіть український словник",
-            filetypes=[("Словники HVK", "*.dic;*.txt"), ("Усі файли", "*.*")],
-        )
-        if file_path:
-            norm_path = os.path.normpath(file_path)
-            ua_var.set(norm_path)
-            if not en_var.get().strip():
-                candidate_en = os.path.join(
-                    os.path.dirname(norm_path), "en.dic"
-                )
-                if os.path.isfile(candidate_en):
-                    en_var.set(candidate_en)
-
-    tk.Button(
-        ua_frame,
-        text="Обрати файл...",
-        command=browse_ua,
-        bg=BTN_BG,
-        fg=ACCENT_COLOR,
-        activebackground=BTN_HOVER,
-        activeforeground="#FFFFFF",
-        relief="flat",
-        font=("Segoe UI", 9, "bold"),
-        padx=10,
-        cursor="hand2",
-    ).pack(side="right", ipady=3)
-
-    tk.Label(
-        dialog,
-        text="3. Англійський словник (en.dic):",
-        bg=BG_COLOR,
-        fg=TEXT_COLOR,
-        font=("Segoe UI", 10, "bold"),
-    ).pack(anchor="w", padx=20, pady=(12, 4))
-
-    en_frame = tk.Frame(dialog, bg=BG_COLOR)
-    en_frame.pack(fill="x", padx=20)
-
-    en_var = tk.StringVar(value=en_path)
-    tk.Entry(
-        en_frame,
-        textvariable=en_var,
-        bg=BTN_BG,
-        fg="#FFFFFF",
-        insertbackground="#FFFFFF",
-        relief="flat",
-        font=("Segoe UI", 10),
-    ).pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
-
-    def browse_en():
-        file_path = filedialog.askopenfilename(
-            title="Оберіть англійський словник",
-            filetypes=[("Словники HVK", "*.dic;*.txt"), ("Усі файли", "*.*")],
-        )
-        if file_path:
-            en_var.set(os.path.normpath(file_path))
-
-    tk.Button(
-        en_frame,
-        text="Обрати файл...",
-        command=browse_en,
-        bg=BTN_BG,
-        fg=ACCENT_COLOR,
-        activebackground=BTN_HOVER,
-        activeforeground="#FFFFFF",
-        relief="flat",
-        font=("Segoe UI", 9, "bold"),
-        padx=10,
-        cursor="hand2",
-    ).pack(side="right", ipady=3)
-
-    extra_frame = tk.Frame(dialog, bg=BG_COLOR)
-    extra_frame.pack(fill="x", padx=20, pady=(14, 4))
-
-    left_opt = tk.Frame(extra_frame, bg=BG_COLOR)
-    left_opt.pack(side="left", fill="x", expand=True)
-    tk.Label(
-        left_opt,
-        text="4. Кількість підказок:",
-        bg=BG_COLOR,
-        fg=TEXT_COLOR,
-        font=("Segoe UI", 9, "bold"),
-    ).pack(anchor="w")
-
-    num_var = tk.StringVar(value=cur_num if cur_num in ("3", "4", "5") else "3")
-    num_menu = tk.OptionMenu(left_opt, num_var, "3", "4", "5")
-    num_menu.config(
+def _option_menu(parent, var, values, width):
+    menu = tk.OptionMenu(parent, var, *values)
+    menu.config(
         bg=BTN_BG,
         fg="#FFFFFF",
         activebackground=BTN_HOVER,
@@ -598,44 +514,17 @@ def show_setup_dialog(current_settings, force_open=False):
         relief="flat",
         highlightthickness=0,
         font=("Segoe UI", 9),
-        width=8,
+        width=width,
     )
-    num_menu["menu"].config(bg=BTN_BG, fg="#FFFFFF")
-    num_menu.pack(anchor="w", pady=(4, 0))
+    menu["menu"].config(bg=BTN_BG, fg="#FFFFFF")
+    return menu
 
-    right_opt = tk.Frame(extra_frame, bg=BG_COLOR)
-    right_opt.pack(side="right", fill="x", expand=True)
-    tk.Label(
-        right_opt,
-        text="5. Модель Gemini:",
-        bg=BG_COLOR,
-        fg=TEXT_COLOR,
-        font=("Segoe UI", 9, "bold"),
-    ).pack(anchor="w")
 
-    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
-    if cur_model not in models:
-        models.insert(0, cur_model)
-    model_var = tk.StringVar(value=cur_model)
-    model_menu = tk.OptionMenu(right_opt, model_var, *models)
-    model_menu.config(
-        bg=BTN_BG,
-        fg="#FFFFFF",
-        activebackground=BTN_HOVER,
-        activeforeground="#FFFFFF",
-        relief="flat",
-        highlightthickness=0,
-        font=("Segoe UI", 9),
-        width=22,
-    )
-    model_menu["menu"].config(bg=BTN_BG, fg="#FFFFFF")
-    model_menu.pack(anchor="w", pady=(4, 0))
-
-    autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+def _check(parent, text, var):
     tk.Checkbutton(
-        dialog,
-        text="Запускати HVK AI Bar автоматично разом із Windows",
-        variable=autostart_var,
+        parent,
+        text=text,
+        variable=var,
         bg=BG_COLOR,
         fg=TEXT_COLOR,
         selectcolor=BTN_BG,
@@ -643,21 +532,154 @@ def show_setup_dialog(current_settings, force_open=False):
         activeforeground="#FFFFFF",
         font=("Segoe UI", 9),
         cursor="hand2",
-    ).pack(anchor="w", padx=20, pady=(10, 0))
+    ).pack(anchor="w", padx=20, pady=(6, 0))
 
-    status_var = tk.StringVar(value="")
-    status_label = tk.Label(
+
+def show_setup_dialog(current_settings, force_open=False, parent=None):
+    s = dict(DEFAULTS)
+    s.update(current_settings)
+    api_key = s["gemini_api_key"].strip()
+    ua_path = s["ua_dict_path"].strip()
+    en_path = s["en_dict_path"].strip()
+    cur_model = s["gemini_model"].strip() or DEFAULTS["gemini_model"]
+    cur_num = s["num_suggestions"].strip()
+
+    has_valid_dict = bool(
+        (ua_path and os.path.isfile(ua_path))
+        or (en_path and os.path.isfile(en_path))
+    )
+    if not force_open and has_valid_dict:
+        return current_settings
+
+    dialog = tk.Toplevel(parent) if parent else tk.Tk()
+    dialog.title("Налаштування HVK AI Bar")
+    dialog.geometry("560x640")
+    dialog.resizable(False, False)
+    dialog.configure(bg=BG_COLOR)
+    dialog.attributes("-topmost", True)
+    dialog.update_idletasks()
+    x = (dialog.winfo_screenwidth() // 2) - 280
+    y = (dialog.winfo_screenheight() // 2) - 320
+    dialog.geometry(f"+{x}+{max(0, y)}")
+
+    result = {}
+    cancelled = {"flag": False}
+    msgs = queue.Queue()
+
+    def on_close():
+        cancelled["flag"] = True
+        dialog.destroy()
+
+    dialog.protocol("WM_DELETE_WINDOW", on_close)
+
+    def poll():
+        try:
+            while True:
+                msgs.get_nowait()()
+        except queue.Empty:
+            pass
+        try:
+            if dialog.winfo_exists():
+                dialog.after(100, poll)
+        except tk.TclError:
+            pass
+
+    api_var = tk.StringVar(master=dialog, value=api_key)
+    ua_var = tk.StringVar(master=dialog, value=ua_path)
+    en_var = tk.StringVar(master=dialog, value=en_path)
+
+    def paste_api():
+        try:
+            api_var.set(dialog.clipboard_get().strip())
+        except Exception:
+            pass
+
+    def browse_ua():
+        file_path = filedialog.askopenfilename(
+            parent=dialog,
+            title="Оберіть український словник",
+            filetypes=[("Словники HVK", "*.dic;*.txt"), ("Усі файли", "*.*")],
+        )
+        if file_path:
+            norm_path = os.path.normpath(file_path)
+            ua_var.set(norm_path)
+            if not en_var.get().strip():
+                candidate_en = os.path.join(os.path.dirname(norm_path), "en.dic")
+                if os.path.isfile(candidate_en):
+                    en_var.set(candidate_en)
+
+    def browse_en():
+        file_path = filedialog.askopenfilename(
+            parent=dialog,
+            title="Оберіть англійський словник",
+            filetypes=[("Словники HVK", "*.dic;*.txt"), ("Усі файли", "*.*")],
+        )
+        if file_path:
+            en_var.set(os.path.normpath(file_path))
+
+    _label(dialog, "1. Google Gemini API ключ (необов'язково):", pady=(14, 4))
+    _entry_row(dialog, api_var, "Вставити", paste_api)
+    _label(dialog, "2. Український словник (ua.dic):")
+    _entry_row(dialog, ua_var, "Обрати файл...", browse_ua)
+    _label(dialog, "3. Англійський словник (en.dic):")
+    _entry_row(dialog, en_var, "Обрати файл...", browse_en)
+
+    extra = tk.Frame(dialog, bg=BG_COLOR)
+    extra.pack(fill="x", padx=20, pady=(14, 4))
+    left = tk.Frame(extra, bg=BG_COLOR)
+    left.pack(side="left", fill="x", expand=True)
+    _label_small = lambda p, t: tk.Label(
+        p, text=t, bg=BG_COLOR, fg=TEXT_COLOR, font=("Segoe UI", 9, "bold")
+    ).pack(anchor="w")
+    _label_small(left, "4. Кількість підказок:")
+    num_var = tk.StringVar(
+        master=dialog, value=cur_num if cur_num in ("3", "4", "5") else "3"
+    )
+    _option_menu(left, num_var, ("3", "4", "5"), 8).pack(anchor="w", pady=(4, 0))
+
+    right = tk.Frame(extra, bg=BG_COLOR)
+    right.pack(side="right", fill="x", expand=True)
+    _label_small(right, "5. Модель Gemini:")
+    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
+    if cur_model not in models:
+        models.insert(0, cur_model)
+    model_var = tk.StringVar(master=dialog, value=cur_model)
+    _option_menu(right, model_var, models, 22).pack(anchor="w", pady=(4, 0))
+
+    autostart_var = tk.BooleanVar(master=dialog, value=is_autostart_enabled())
+    learn_var = tk.BooleanVar(master=dialog, value=s["learn_enabled"] == "1")
+    punct_var = tk.BooleanVar(master=dialog, value=s["smart_punct"] == "1")
+    _check(dialog, "Запускати HVK AI Bar разом із Windows", autostart_var)
+    _check(
+        dialog,
+        "Вчитися з того, що я пишу (слова та фрази, лише локально)",
+        learn_var,
+    )
+    _check(
+        dialog,
+        "Розумна пунктуація (після підказки «слово ,» → «слово, »)",
+        punct_var,
+    )
+
+    status_var = tk.StringVar(master=dialog, value="")
+    tk.Label(
         dialog,
         textvariable=status_var,
         bg=BG_COLOR,
         fg=ACCENT_COLOR,
         font=("Segoe UI", 9),
-    )
-    status_label.pack(anchor="w", padx=20, pady=(8, 0))
+        wraplength=520,
+        justify="left",
+    ).pack(anchor="w", padx=20, pady=(10, 0))
+
+    btn_row = tk.Frame(dialog, bg=BG_COLOR)
+    btn_row.pack(fill="x", padx=20, pady=(10, 4))
+    btn_row2 = tk.Frame(dialog, bg=BG_COLOR)
+    btn_row2.pack(fill="x", padx=20, pady=(4, 10))
 
     def on_download_best():
         cur_ua = ua_var.get().strip()
-        if cur_ua and os.path.exists(os.path.dirname(cur_ua)):
+        if cur_ua and os.path.isdir(os.path.dirname(cur_ua)):
             target_dir = os.path.dirname(cur_ua)
         else:
             target_dir = BASE_DIR
@@ -668,9 +690,7 @@ def show_setup_dialog(current_settings, force_open=False):
             try:
                 dic_path, count = download_and_build_best_dict(
                     target_dir,
-                    progress_cb=lambda msg: dialog.after(
-                        0, lambda m=msg: status_var.set(m)
-                    ),
+                    progress_cb=lambda m: msgs.put(lambda: status_var.set(m)),
                 )
 
                 def on_done():
@@ -679,57 +699,58 @@ def show_setup_dialog(current_settings, force_open=False):
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
-                dialog.after(0, on_done)
+                msgs.put(on_done)
             except Exception as err:
                 def on_err():
                     status_var.set(f"Помилка: {err}")
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
-                dialog.after(0, on_err)
+                msgs.put(on_err)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    btn_row = tk.Frame(dialog, bg=BG_COLOR)
-    btn_row.pack(fill="x", padx=20, pady=(14, 10))
-
-    dl_btn = tk.Button(
-        btn_row,
-        text="Завантажити найкращий UA словник + базу",
-        command=on_download_best,
-        bg=BTN_BG,
-        fg=ACCENT_COLOR,
-        activebackground=BTN_HOVER,
-        activeforeground="#FFFFFF",
-        relief="flat",
-        font=("Segoe UI", 9, "bold"),
-        cursor="hand2",
-    )
-    dl_btn.pack(side="left", ipadx=10, ipady=6)
+    def on_reset_memory():
+        if not messagebox.askyesno(
+            "Скинути пам'ять",
+            "Видалити всі вивчені слова та фрази?\n"
+            "Словники та стартову базу можна завантажити знову кнопкою вище.",
+            parent=dialog,
+        ):
+            return
+        try:
+            clear_learned_memory(ua_var.get().strip(), en_var.get().strip())
+            status_var.set("Навчену пам'ять скинуто.")
+        except Exception as err:
+            status_var.set(f"Не вдалося скинути: {err}")
 
     def on_save_and_start():
-        entered_api = api_var.get().strip()
         entered_ua = ua_var.get().strip()
         entered_en = en_var.get().strip()
-
         if not entered_ua and not entered_en:
             messagebox.showwarning(
-                "Увага",
-                "Оберіть хоча б один словник!",
-                parent=dialog,
+                "Увага", "Оберіть хоча б один словник!", parent=dialog
             )
             return
-
-        new_cfg = dict(current_settings)
-        new_cfg["gemini_api_key"] = entered_api
+        new_cfg = dict(s)
+        new_cfg["gemini_api_key"] = api_var.get().strip()
         new_cfg["gemini_model"] = model_var.get().strip()
         new_cfg["ua_dict_path"] = entered_ua
         new_cfg["en_dict_path"] = entered_en
         new_cfg["num_suggestions"] = num_var.get().strip()
+        new_cfg["learn_enabled"] = "1" if learn_var.get() else "0"
+        new_cfg["smart_punct"] = "1" if punct_var.get() else "0"
         save_config(new_cfg)
         set_autostart(autostart_var.get())
         result.update(new_cfg)
         dialog.destroy()
+
+    dl_btn = _flat_button(
+        btn_row,
+        "Завантажити найкращий UA словник + базу",
+        on_download_best,
+    )
+    dl_btn.pack(side="left", ipadx=4, ipady=6)
 
     save_btn = tk.Button(
         btn_row,
@@ -745,46 +766,65 @@ def show_setup_dialog(current_settings, force_open=False):
     )
     save_btn.pack(side="right", ipadx=14, ipady=5)
 
-    dialog.mainloop()
+    _flat_button(
+        btn_row2, "Скинути навчену пам'ять", on_reset_memory, fg="#FF8A80"
+    ).pack(side="left", ipady=4)
+
+    dialog.after(100, poll)
+    if parent:
+        dialog.grab_set()
+        dialog.wait_window(dialog)
+    else:
+        dialog.mainloop()
 
     if cancelled["flag"] and not force_open:
         sys.exit(0)
     return result if result else current_settings
 
 
+# ----------------------------------------------------------------------------
+# Предиктор (n-грами 2/3/4 + словник + нечіткий пошук)
+# ----------------------------------------------------------------------------
 class SwiftPredictor:
     def __init__(self, ua_dict_path, en_dict_path):
         self.ua_dict_path = ua_dict_path
         self.en_dict_path = en_dict_path
+        self.db_path = resolve_db_path(ua_dict_path, en_dict_path)
+        self.storage_dir = os.path.dirname(self.db_path)
 
-        ref_path = ua_dict_path if ua_dict_path else en_dict_path
-        if ref_path and os.path.exists(os.path.dirname(ref_path)):
-            storage_dir = os.path.dirname(ref_path)
-        else:
-            storage_dir = BASE_DIR
-        self.db_path = os.path.join(storage_dir, "hvk_context_memory.db")
+        self.lock = threading.RLock()
+        self.freq = {"uk": {}, "en": {}}
+        self.display = {"uk": {}, "en": {}}
+        self.sorted_words = {"uk": [], "en": []}
+        self._bucket_cache = {}
+        self.ngrams = {}
+        self.ngram_tot = {}
+        self.pending = {}
 
-        self.words_freq = {"uk": {}, "en": {}}
-        self.prefix_index = {"uk": {}, "en": {}}
-        self.bigrams = {}
-        self.trigrams = {}
-        self._init_db(storage_dir)
+        self._load()
+        self.db_q = queue.Queue()
+        self._writer = threading.Thread(target=self._writer_loop, daemon=True)
+        self._writer.start()
 
+    # ---- завантаження ----------------------------------------------------
     @staticmethod
     def _detect_word_lang(word):
-        return "uk" if re.search(r"[а-яА-ЯіІїЇєЄґҐ]", word) else "en"
+        return detect_word_lang(word)
 
     @staticmethod
     def _clean_token(word):
-        return re.sub(r"[^а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", "", word).lower()
+        return clean_token(word)
 
-    def _add_word_to_memory(self, word, freq):
-        lang = self._detect_word_lang(word)
-        w_low = word.lower()
-        cur = self.words_freq[lang].get(w_low)
-        if cur is None or freq > cur[1]:
-            self.words_freq[lang][w_low] = (w_low, freq)
-            self.prefix_index[lang].setdefault(w_low[0], set()).add(w_low)
+    def _set_word(self, lang, w, f, keep_max=False, insort=True):
+        cur = self.freq[lang].get(w)
+        if cur is None:
+            self.freq[lang][w] = f
+            if insort:
+                bisect.insort(self.sorted_words[lang], w)
+            self._bucket_cache.pop((lang, w[0]), None)
+        elif (not keep_max) or f > cur:
+            self.freq[lang][w] = f
+            self._bucket_cache.pop((lang, w[0]), None)
 
     def _read_dic_file(self, file_path, forced_lang=None, base_boost=0):
         if not file_path or not os.path.isfile(file_path):
@@ -793,314 +833,432 @@ class SwiftPredictor:
         for enc in ("utf-8-sig", "utf-16", "cp1251"):
             try:
                 with open(file_path, "r", encoding=enc) as f:
-                    lines = [line.strip() for line in f if line.strip()]
+                    lines = [ln.strip() for ln in f if ln.strip()]
                 if lines:
                     break
             except Exception:
                 continue
+        if not lines:
+            return
 
+        head = lines[:50]
+        flat = lines[0].isdigit() or any("/" in ln for ln in head)
         total = len(lines)
         for idx, raw_line in enumerate(lines):
-            word = raw_line.split("\t")[0].strip()
-            if not word or len(word) < 2 or word.isdigit():
+            parts = raw_line.split("\t")
+            orig = parts[0].split("/")[0].strip().translate(APOS_TABLE)
+            if len(orig) < 2 or orig.isdigit():
                 continue
-            lang = forced_lang if forced_lang else self._detect_word_lang(word)
-            w_low = word.lower()
-            if w_low not in self.words_freq[lang]:
+            low = orig.lower()
+            if not DIC_WORD_RE.match(low):
+                continue
+            lang = forced_lang or detect_word_lang(low)
+            if len(parts) > 1 and parts[1].strip().isdigit():
+                freq = int(parts[1]) + base_boost
+            elif flat:
+                freq = 5 + base_boost
+            else:
                 freq = max(1, (total - idx) // 500) + base_boost
-                self.words_freq[lang][w_low] = (word, freq)
-                self.prefix_index[lang].setdefault(w_low[0], set()).add(w_low)
+            self._set_word(lang, low, freq, keep_max=True, insort=False)
+            if orig != low and orig[:1].isupper():
+                self.display[lang].setdefault(low, orig)
+            elif orig == low:
+                self.display[lang].pop(low, None)
 
-    def _init_db(self, storage_dir):
-        self._read_dic_file(self.ua_dict_path, forced_lang="uk", base_boost=0)
-        self._read_dic_file(self.en_dict_path, forced_lang="en", base_boost=0)
-
-        custom_dic = os.path.join(storage_dir, "custom.dic")
-        if os.path.isfile(custom_dic):
-            self._read_dic_file(custom_dic, forced_lang=None, base_boost=50)
+    def _load(self):
+        self._read_dic_file(self.ua_dict_path, forced_lang="uk")
+        self._read_dic_file(self.en_dict_path, forced_lang="en")
+        custom_dic = os.path.join(self.storage_dir, "custom.dic")
+        self._read_dic_file(custom_dic, forced_lang=None, base_boost=50)
 
         conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS user_words "
-            "(word TEXT PRIMARY KEY, freq INTEGER)"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS word_pairs "
-            "(prev_word TEXT, next_word TEXT, freq INTEGER, "
-            "PRIMARY KEY (prev_word, next_word))"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS word_trigrams "
-            "(w1 TEXT, w2 TEXT, w3 TEXT, freq INTEGER, "
-            "PRIMARY KEY (w1, w2, w3))"
-        )
-        c.execute("SELECT word, freq FROM user_words")
-        for w, f in c.fetchall():
-            if w and len(w) >= 2:
-                self._add_word_to_memory(w, f)
+        try:
+            init_schema(conn)
+            self._migrate_old_tables(conn)
+            self._prune_ngrams(conn)
+            c = conn.cursor()
+            c.execute("SELECT word, freq FROM user_words")
+            for w, f in c.fetchall():
+                w = clean_token(w or "")
+                if len(w) >= 2:
+                    self._set_word(
+                        detect_word_lang(w), w, f, keep_max=True, insort=False
+                    )
+            c.execute("SELECT ctx, next, freq FROM ngrams")
+            for ctx, nxt, f in c.fetchall():
+                if ctx and nxt:
+                    self._ng_add_mem(ctx, nxt, f, replace=True)
+        finally:
+            conn.close()
 
-        c.execute("SELECT prev_word, next_word, freq FROM word_pairs")
-        for pw, nw, f in c.fetchall():
-            if pw and nw:
-                self.bigrams.setdefault(pw.lower(), {})[nw.lower()] = f
-
-        c.execute("SELECT w1, w2, w3, freq FROM word_trigrams")
-        for w1, w2, w3, f in c.fetchall():
-            if w1 and w2 and w3:
-                self.trigrams.setdefault((w1.lower(), w2.lower()), {})[
-                    w3.lower()
-                ] = f
-        conn.close()
-
-    def learn_sequence(self, word, prev_word=None, prev_prev_word=None):
-        w_low = self._clean_token(word)
-        if len(w_low) < 2 or len(w_low) > 35:
-            return
-        lang = self._detect_word_lang(w_low)
-        cur = self.words_freq[lang].get(w_low)
-        current_freq = cur[1] if cur else 10
-        new_freq = current_freq + 80
-        self._add_word_to_memory(w_low, new_freq)
-
-        pair_to_save = None
-        trigram_to_save = None
-
-        p1 = self._clean_token(prev_word) if prev_word else ""
-        p2 = self._clean_token(prev_prev_word) if prev_prev_word else ""
-
-        if len(p1) >= 2 and p1 != w_low:
-            pair_dict = self.bigrams.setdefault(p1, {})
-            pair_freq = pair_dict.get(w_low, 0) + 2
-            pair_dict[w_low] = pair_freq
-            pair_to_save = (p1, w_low, pair_freq)
-
-        if len(p2) >= 2 and len(p1) >= 2 and not (p2 == p1 == w_low):
-            tri_dict = self.trigrams.setdefault((p2, p1), {})
-            tri_freq = tri_dict.get(w_low, 0) + 3
-            tri_dict[w_low] = tri_freq
-            trigram_to_save = (p2, p1, w_low, tri_freq)
-
-        threading.Thread(
-            target=self._save_to_db,
-            args=(w_low, new_freq, pair_to_save, trigram_to_save),
-            daemon=True,
-        ).start()
-
-    def _save_to_db(self, word, freq, pair_to_save=None, trigram_to_save=None):
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        c.execute(
-            "INSERT INTO user_words (word, freq) VALUES (?, ?) "
-            "ON CONFLICT(word) DO UPDATE SET freq = ?",
-            (word, freq, freq),
-        )
-        if pair_to_save:
-            pw, nw, pf = pair_to_save
-            c.execute(
-                "INSERT INTO word_pairs "
-                "(prev_word, next_word, freq) VALUES (?, ?, ?) "
-                "ON CONFLICT(prev_word, next_word) "
-                "DO UPDATE SET freq = ?",
-                (pw, nw, pf, pf),
-            )
-        if trigram_to_save:
-            w1, w2, w3, tf = trigram_to_save
-            c.execute(
-                "INSERT INTO word_trigrams "
-                "(w1, w2, w3, freq) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(w1, w2, w3) DO UPDATE SET freq = ?",
-                (w1, w2, w3, tf, tf),
-            )
-        conn.commit()
-        conn.close()
-
-    def get_swift_next_predictions(self, context_words, limit=3):
-        if not context_words:
-            return []
-
-        results = []
-        seen = set()
-
-        w_last = self._clean_token(context_words[-1])
-        w_prev = (
-            self._clean_token(context_words[-2])
-            if len(context_words) >= 2
-            else ""
-        )
-
-        if w_prev and w_last:
-            tri_candidates = self.trigrams.get((w_prev, w_last), {})
-            sorted_tri = sorted(
-                tri_candidates.items(), key=lambda x: x[1], reverse=True
-            )
-            for next_w, _ in sorted_tri:
-                if next_w not in seen:
-                    results.append(next_w)
-                    seen.add(next_w)
-                if len(results) >= limit:
-                    return results
-
-        if w_last:
-            bi_candidates = self.bigrams.get(w_last, {})
-            sorted_bi = sorted(
-                bi_candidates.items(), key=lambda x: x[1], reverse=True
-            )
-            for next_w, bi_freq in sorted_bi:
-                if next_w not in seen:
-                    tri_cont = self.trigrams.get((w_last, next_w), {})
-                    if tri_cont:
-                        top_w3, top_f3 = max(
-                            tri_cont.items(), key=lambda x: x[1]
-                        )
-                        if top_f3 >= 4 and bi_freq >= 4:
-                            phrase = f"{next_w} {top_w3}"
-                            results.append(phrase)
-                            seen.add(next_w)
-                            seen.add(phrase)
-                            if len(results) >= limit:
-                                return results
-                            continue
-
-                    results.append(next_w)
-                    seen.add(next_w)
-                if len(results) >= limit:
-                    return results
-
-        return results[:limit]
+        for lang in ("uk", "en"):
+            self.sorted_words[lang] = sorted(self.freq[lang])
 
     @staticmethod
-    def _damerau_levenshtein(s1, s2):
-        len1, len2 = len(s1), len(s2)
-        if abs(len1 - len2) > 2:
-            return 99
-        dp = list(range(len2 + 1))
-        for i in range(1, len1 + 1):
-            prev = dp[0]
-            dp[0] = i
-            for j in range(1, len2 + 1):
-                temp = dp[j]
-                cost = 0 if s1[i - 1] == s2[j - 1] else 1
-                dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
-                prev = temp
-        if len1 >= 2 and len2 >= 2:
-            for k in range(min(len1, len2) - 1):
-                if s1[k] == s2[k + 1] and s1[k + 1] == s2[k]:
-                    swapped = s1[:k] + s1[k + 1] + s1[k] + s1[k + 2 :]
-                    if swapped == s2:
-                        return 1
-        return dp[len2]
+    def _migrate_old_tables(conn):
+        c = conn.cursor()
+        if c.execute("SELECT COUNT(*) FROM ngrams").fetchone()[0] > 0:
+            return
+        names = {
+            r[0]
+            for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if "word_pairs" in names:
+            c.execute(
+                "INSERT OR IGNORE INTO ngrams (ctx, next, freq) "
+                "SELECT prev_word, next_word, freq FROM word_pairs"
+            )
+        if "word_trigrams" in names:
+            c.execute(
+                "INSERT OR IGNORE INTO ngrams (ctx, next, freq) "
+                "SELECT w1 || ' ' || w2, w3, freq FROM word_trigrams"
+            )
+        conn.commit()
+
+    @staticmethod
+    def _prune_ngrams(conn):
+        c = conn.cursor()
+        n = c.execute("SELECT COUNT(*) FROM ngrams").fetchone()[0]
+        if n > MAX_NGRAMS:
+            row = c.execute(
+                "SELECT freq FROM ngrams ORDER BY freq LIMIT 1 OFFSET ?",
+                (n // 2,),
+            ).fetchone()
+            if row:
+                c.execute("DELETE FROM ngrams WHERE freq <= ?", (row[0],))
+                conn.commit()
+
+    # ---- запис у БД (один фоновий потік, пакетні коміти) ------------------
+    def _writer_loop(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
+            pass
+        pending = 0
+        while True:
+            try:
+                item = self.db_q.get(timeout=2)
+            except queue.Empty:
+                item = None
+            if item is not None:
+                kind = item[0]
+                try:
+                    if kind == "word":
+                        conn.execute(
+                            "INSERT INTO user_words (word, freq) VALUES (?, ?) "
+                            "ON CONFLICT(word) DO UPDATE SET freq = excluded.freq",
+                            (item[1], item[2]),
+                        )
+                        pending += 1
+                    elif kind == "ngram":
+                        conn.execute(
+                            "INSERT INTO ngrams (ctx, next, freq) VALUES (?, ?, ?) "
+                            "ON CONFLICT(ctx, next) DO UPDATE SET freq = excluded.freq",
+                            (item[1], item[2], item[3]),
+                        )
+                        pending += 1
+                except sqlite3.Error:
+                    pass
+                if kind == "stop":
+                    conn.commit()
+                    break
+            if pending and (item is None or pending >= 50):
+                conn.commit()
+                pending = 0
+        conn.close()
+
+    def close(self):
+        self.db_q.put(("stop",))
+        self._writer.join(timeout=3)
+
+    # ---- n-грами -----------------------------------------------------------
+    def _ng_add_mem(self, ctx, nxt, value, replace=False):
+        d = self.ngrams.setdefault(ctx, {})
+        old = d.get(nxt, 0)
+        new = value if replace else old + value
+        d[nxt] = new
+        self.ngram_tot[ctx] = self.ngram_tot.get(ctx, 0) + (new - old)
+        return new
+
+    def _is_known(self, tok):
+        if tok == BOS:
+            return True
+        return tok in self.freq["uk"] or tok in self.freq["en"]
+
+    def learn(self, word, history):
+        """Вчить слово і n-грами (контекст 1..3 слів). history - попередні токени."""
+        w = clean_token(word)
+        if len(w) < 2 or len(w) > 35:
+            return False
+        lang = detect_word_lang(w)
+        with self.lock:
+            cur = self.freq[lang].get(w)
+            if cur is None:
+                cnt = self.pending.get(w, 0) + 1
+                if cnt < 2:
+                    self.pending[w] = cnt
+                    if len(self.pending) > 3000:
+                        self.pending.clear()
+                    return False
+                self.pending.pop(w, None)
+                new_f = LEARN_NEW_FREQ
+            else:
+                new_f = cur + LEARN_BOOST
+            self._set_word(lang, w, new_f)
+            self.db_q.put(("word", w, new_f))
+
+            hist = list(history[-3:])
+            for n in (1, 2, 3):
+                if len(hist) < n:
+                    break
+                ctx_tokens = hist[-n:]
+                if not all(self._is_known(t) for t in ctx_tokens):
+                    continue
+                ctx = " ".join(ctx_tokens)
+                new_val = self._ng_add_mem(ctx, w, NG_USER_INC)
+                self.db_q.put(("ngram", ctx, w, new_val))
+        return True
+
+    def _next_dist(self, context):
+        ctx = list(context[-3:])
+        dist = {}
+        weights = {3: 0.5, 2: 0.3, 1: 0.2}
+        for n, wt in weights.items():
+            if len(ctx) < n:
+                continue
+            key = " ".join(ctx[-n:])
+            d = self.ngrams.get(key)
+            if not d:
+                continue
+            total = self.ngram_tot.get(key) or 1
+            for w, c in d.items():
+                dist[w] = dist.get(w, 0.0) + wt * c / total
+        return dist
+
+    def _fmt(self, w, cap=False):
+        if w == BOS:
+            return w
+        lang = detect_word_lang(w)
+        form = self.display[lang].get(w, w)
+        return cap_first(form) if cap else form
+
+    def _extend_phrase(self, context, first, max_extra=2):
+        """Продовжує слово до фрази, якщо користувач писав її кілька разів."""
+        chain = list(context) + [first]
+        extra = []
+        for _ in range(max_extra):
+            key = " ".join(chain[-2:])
+            d = self.ngrams.get(key)
+            if not d:
+                break
+            total = self.ngram_tot.get(key) or 1
+            w, cnt = max(d.items(), key=lambda kv: kv[1])
+            if w == BOS or cnt < NG_STARTER or cnt / total < 0.6:
+                break
+            extra.append(w)
+            chain.append(w)
+        return extra
+
+    def predict_next(self, context, limit=3):
+        if not context:
+            return []
+        with self.lock:
+            dist = self._next_dist(context)
+            dist.pop(BOS, None)
+            ranked = heapq.nlargest(
+                limit * 2, dist.items(), key=lambda kv: kv[1]
+            )
+            out, seen = [], set()
+            for w, _ in ranked:
+                if w in seen:
+                    continue
+                seen.add(w)
+                rest = self._extend_phrase(context, w)
+                phrase = " ".join([self._fmt(w)] + [self._fmt(r) for r in rest])
+                out.append(phrase)
+                if len(out) >= limit:
+                    break
+        return out
+
+    # ---- підказки по префіксу ---------------------------------------------
+    @staticmethod
+    def _osa(a, b, max_d=2):
+        la, lb = len(a), len(b)
+        if abs(la - lb) > max_d:
+            return max_d + 1
+        prev2 = None
+        prev = list(range(lb + 1))
+        for i in range(1, la + 1):
+            cur = [i] + [0] * lb
+            row_min = i
+            for j in range(1, lb + 1):
+                cost = 0 if a[i - 1] == b[j - 1] else 1
+                v = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+                if (
+                    i > 1
+                    and j > 1
+                    and a[i - 1] == b[j - 2]
+                    and a[i - 2] == b[j - 1]
+                ):
+                    v = min(v, prev2[j - 2] + 1)
+                cur[j] = v
+                if v < row_min:
+                    row_min = v
+            if row_min > max_d:
+                return max_d + 1
+            prev2, prev = prev, cur
+        return prev[lb]
+
+    def _bucket(self, lang, ch):
+        key = (lang, ch)
+        b = self._bucket_cache.get(key)
+        if b is None:
+            freq = self.freq[lang]
+            words = [w for w in self.sorted_words[lang] if w[0] == ch]
+            words.sort(key=lambda w: -freq[w])
+            b = words[:6000]
+            self._bucket_cache[key] = b
+        return b
 
     def get_prefix_matches(
-        self, prefix, context_words=None, lang=None, limit=3
+        self, prefix, context_words=None, lang=None, limit=3, cap_start=False
     ):
-        if not prefix:
+        p = clean_token(prefix)
+        if not p:
             return []
-        detected_lang = lang if lang else self._detect_word_lang(prefix)
-        p_low = prefix.lower()
-        is_cap = prefix[0].isupper()
-        target_dict = self.words_freq.get(detected_lang, {})
-        candidates = self.prefix_index.get(detected_lang, {}).get(
-            p_low[0], set()
-        )
+        is_cap = prefix[:1].isupper() or cap_start
+        lang = lang or detect_word_lang(p)
+        with self.lock:
+            dist = self._next_dist(context_words) if context_words else {}
+            freq = self.freq[lang]
+            words = self.sorted_words[lang]
+            lo = bisect.bisect_left(words, p)
+            hi = bisect.bisect_left(words, p + "\uffff", lo)
+            top = heapq.nlargest(
+                limit,
+                words[lo:hi],
+                key=lambda w: freq[w] + 20000 * dist.get(w, 0.0),
+            )
+            results = [self._fmt(w, is_cap) for w in top]
+            seen = set(top)
 
-        context_boost_words = set()
-        if context_words:
-            for w in self.get_swift_next_predictions(context_words, limit=5):
-                first_token = w.split()[0].lower()
-                context_boost_words.add(first_token)
-
-        exact_matches = []
-        for w_low in candidates:
-            if w_low.startswith(p_low):
-                orig_word, freq = target_dict[w_low]
-                boost = 5000 if w_low in context_boost_words else 0
-                exact_matches.append((orig_word, freq + boost, w_low == p_low))
-
-        exact_matches.sort(key=lambda x: (-x[1], not x[2], len(x[0])))
-        results = []
-        seen = set()
-        for orig_word, _, _ in exact_matches[:limit]:
-            formatted = orig_word.capitalize() if is_cap else orig_word
-            results.append(formatted)
-            seen.add(orig_word.lower())
-
-        if len(results) < limit and len(p_low) >= 2:
-            max_dist = 1 if len(p_low) <= 4 else 2
-            fuzzy_matches = []
-            for w_low in candidates:
-                if w_low in seen:
-                    continue
-                if abs(len(w_low) - len(p_low)) > max_dist + 2:
-                    continue
-                dist = self._damerau_levenshtein(p_low, w_low)
-                if dist <= max_dist:
-                    orig_word, freq = target_dict[w_low]
-                    fuzzy_matches.append((orig_word, dist, freq))
-                elif len(w_low) > len(p_low):
-                    pref_slice = w_low[: len(p_low)]
-                    dist_pref = self._damerau_levenshtein(p_low, pref_slice)
-                    if dist_pref == 1:
-                        orig_word, freq = target_dict[w_low]
-                        fuzzy_matches.append((orig_word, 1.5, freq))
-
-            fuzzy_matches.sort(key=lambda x: (x[1], -x[2], len(x[0])))
-            for orig_word, _, _ in fuzzy_matches:
-                if len(results) >= limit:
-                    break
-                if orig_word.lower() not in seen:
-                    formatted = orig_word.capitalize() if is_cap else orig_word
-                    results.append(formatted)
-                    seen.add(orig_word.lower())
-
+            if len(results) < limit and len(p) >= 2:
+                max_d = 1 if len(p) <= 4 else 2
+                lp = len(p)
+                fuzzy = []
+                for w in self._bucket(lang, p[0]):
+                    if w in seen:
+                        continue
+                    lw = len(w)
+                    d = None
+                    if abs(lw - lp) <= max_d:
+                        dd = self._osa(p, w, max_d)
+                        if dd <= max_d:
+                            d = dd
+                    if d is None and lw > lp:
+                        if self._osa(p, w[:lp], 1) == 1:
+                            d = 1.5
+                    if d is not None:
+                        fuzzy.append(
+                            (d, -(freq[w] + 20000 * dist.get(w, 0.0)), w)
+                        )
+                fuzzy.sort()
+                for _, _, w in fuzzy:
+                    if len(results) >= limit:
+                        break
+                    results.append(self._fmt(w, is_cap))
+                    seen.add(w)
         return results
 
 
+# ----------------------------------------------------------------------------
+# Пошук вікна HVK (з кешем PID)
+# ----------------------------------------------------------------------------
+_kernel32 = None
+_PID_CACHE = {}
+
+
+def _get_kernel32():
+    global _kernel32
+    if _kernel32 is None:
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        _kernel32 = k
+    return _kernel32
+
+
+def _pid_is_hvk(pid):
+    now = time.monotonic()
+    hit = _PID_CACHE.get(pid)
+    if hit and now - hit[1] < 60:
+        return hit[0]
+    k = _get_kernel32()
+    is_hvk = False
+    h_proc = k.OpenProcess(0x1000, False, pid)
+    if h_proc:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(512)
+        if k.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
+            exe_name = os.path.basename(buf.value).lower()
+            is_hvk = exe_name in HVK_PROCESS_NAMES or (
+                "hvk" in exe_name and "svc" not in exe_name
+            )
+        k.CloseHandle(h_proc)
+    _PID_CACHE[pid] = (is_hvk, now)
+    return is_hvk
+
+
 def find_hvk_window():
-    target_hwnd = None
-    target_rect = None
-    kernel32 = ctypes.windll.kernel32
+    found = {"hwnd": None, "rect": None, "pid": None}
 
     def enum_cb(hwnd, _):
-        nonlocal target_hwnd, target_rect
-        if not win32gui.IsWindowVisible(hwnd):
+        if found["hwnd"] or not win32gui.IsWindowVisible(hwnd):
             return
         try:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
-            h_proc = kernel32.OpenProcess(0x1000, False, pid)
-            if h_proc:
-                buf = ctypes.create_unicode_buffer(512)
-                size = ctypes.c_ulong(512)
-                if kernel32.QueryFullProcessImageNameW(
-                    h_proc, 0, buf, ctypes.byref(size)
-                ):
-                    exe_name = os.path.basename(buf.value).lower()
-                    is_hvk = exe_name in HVK_PROCESS_NAMES or (
-                        "hvk" in exe_name and "svc" not in exe_name
-                    )
-                    if is_hvk:
-                        rect = win32gui.GetWindowRect(hwnd)
-                        if (rect[2] - rect[0]) > 200 and (
-                            rect[3] - rect[1]
-                        ) > 80:
-                            target_hwnd = hwnd
-                            target_rect = rect
-                kernel32.CloseHandle(h_proc)
+            if not _pid_is_hvk(pid):
+                return
+            rect = win32gui.GetWindowRect(hwnd)
+            if (rect[2] - rect[0]) > 200 and (rect[3] - rect[1]) > 80:
+                found.update(hwnd=hwnd, rect=rect, pid=pid)
         except Exception:
             pass
 
-    win32gui.EnumWindows(enum_cb, None)
-    return target_hwnd, target_rect
+    try:
+        win32gui.EnumWindows(enum_cb, None)
+    except Exception:
+        pass
+    return found["hwnd"], found["rect"], found["pid"]
 
 
+# ----------------------------------------------------------------------------
+# Оверлей-бар
+# ----------------------------------------------------------------------------
 class HVKOverlayBar:
     def __init__(self, settings, predictor):
         self.settings = settings
         self.predictor = predictor
-        self.bar_height = int(settings.get("bar_height", "38"))
+        try:
+            self.bar_height = int(settings.get("bar_height", "38"))
+        except ValueError:
+            self.bar_height = 38
         self.num_suggestions = max(
             3, min(5, int(settings.get("num_suggestions", "3")))
         )
+        self.learning = settings.get("learn_enabled", "1") == "1"
+        self.smart_punct = settings.get("smart_punct", "1") == "1"
 
         self.context_words = []
         self.current_prefix = ""
@@ -1108,15 +1266,51 @@ class HVKOverlayBar:
         self.last_fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
         self.hvk_hwnd = None
         self.hvk_rect = None
+        self.hvk_pid = None
         self.last_geometry = None
+        self._last_scan = 0.0
 
         self.state_lock = threading.Lock()
         self.ai_request_id = 0
         self.kb_listener = None
         self.mouse_listener = None
-        self.win_event_hook = None
-        self.win_event_cb = None
+        self._fg_hook = None
+        self._fg_cb = None
+        self._loc_hook = None
+        self._loc_cb = None
+        self._loc_pid = None
         self.is_injecting = False
+        self.suspended = False
+        self.after_space = False
+        self.auto_space = False
+        self.mods_down = set()
+        self.ui_q = queue.SimpleQueue()
+        self.http = requests.Session()
+        self._ai_cache = {}
+
+        K = keyboard.Key
+        self._shift_keys = {
+            getattr(K, n)
+            for n in ("shift", "shift_l", "shift_r", "caps_lock")
+            if hasattr(K, n)
+        }
+        self._mod_keys = {
+            getattr(K, n)
+            for n in (
+                "ctrl", "ctrl_l", "ctrl_r", "alt", "alt_l", "alt_r",
+                "alt_gr", "cmd", "cmd_l", "cmd_r",
+            )
+            if hasattr(K, n)
+        }
+        self._altgr = getattr(K, "alt_gr", None)
+        self._nav_keys = {
+            getattr(K, n)
+            for n in (
+                "left", "right", "up", "down", "home", "end",
+                "page_up", "page_down", "esc", "tab", "delete",
+            )
+            if hasattr(K, n)
+        }
 
         self.root = tk.Tk()
         self.root.overrideredirect(True)
@@ -1125,9 +1319,7 @@ class HVKOverlayBar:
 
         self.root.update_idletasks()
         self.bar_hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
-        ex_style = win32gui.GetWindowLong(
-            self.bar_hwnd, win32con.GWL_EXSTYLE
-        )
+        ex_style = win32gui.GetWindowLong(self.bar_hwnd, win32con.GWL_EXSTYLE)
         win32gui.SetWindowLong(
             self.bar_hwnd,
             win32con.GWL_EXSTYLE,
@@ -1187,13 +1379,53 @@ class HVKOverlayBar:
         )
         self.settings_btn.pack(side="right", fill="y", padx=(0, 0), pady=3)
 
+        self.learn_btn = tk.Button(
+            self.root,
+            text="🧠" if self.learning else "⏸",
+            bg=BTN_BG,
+            fg=ACCENT_COLOR if self.learning else "#FF8A80",
+            activebackground=BTN_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            font=("Segoe UI Emoji", 10),
+            width=3,
+            cursor="hand2",
+            command=self.toggle_learning,
+        )
+        self.learn_btn.pack(side="right", fill="y", padx=(0, 0), pady=3)
+
         self.buttons = []
         self.current_suggestions = []
         self._build_suggestion_buttons()
 
         self.is_visible = False
-        self._install_win_event_hook()
+        self._install_foreground_hook()
+        self._pump_ui()
         self._track_hvk_position()
+
+    # ---- UI-черга (усі зміни Tk тільки з головного потоку) -------------------
+    def _ui(self, fn):
+        self.ui_q.put(fn)
+
+    def _pump_ui(self):
+        try:
+            while True:
+                fn = self.ui_q.get_nowait()
+                try:
+                    fn()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        self.root.after(15, self._pump_ui)
+
+    def toggle_learning(self):
+        self.learning = not self.learning
+        self.learn_btn.config(
+            text="🧠" if self.learning else "⏸",
+            fg=ACCENT_COLOR if self.learning else "#FF8A80",
+        )
 
     def _build_suggestion_buttons(self):
         for btn in self.buttons:
@@ -1201,7 +1433,6 @@ class HVKOverlayBar:
         self.buttons = []
         self.current_suggestions = [""] * self.num_suggestions
         center_idx = self.num_suggestions // 2
-
         for i in range(self.num_suggestions):
             base_bg = BTN_CENTER_BG if i == center_idx else BTN_BG
             btn = tk.Button(
@@ -1220,46 +1451,84 @@ class HVKOverlayBar:
             btn.pack(side="left", fill="both", expand=True, padx=2, pady=3)
             self.buttons.append(btn)
 
-    def _install_win_event_hook(self):
+    # ---- хуки вікон ---------------------------------------------------------------
+    def _install_foreground_hook(self):
         user32 = ctypes.windll.user32
-
-        def _callback(
-            hHook, event, hwnd, idObject, idChild, dwEventThread, dwmsTime
-        ):
-            if event == EVENT_SYSTEM_FOREGROUND:
-                if hwnd and hwnd != self.bar_hwnd and hwnd != self.hvk_hwnd:
-                    if hwnd != self.last_fg_hwnd:
-                        self.last_fg_hwnd = hwnd
-                        self._reset_context_buffer(clear_history=True)
-            elif event == EVENT_OBJECT_LOCATIONCHANGE:
-                if hwnd and hwnd == self.hvk_hwnd and idObject == 0:
-                    self.root.after_idle(self._sync_position_fast)
-
-        self.win_event_cb = WinEventProcType(_callback)
-        self.win_event_hook = user32.SetWinEventHook(
+        user32.SetWinEventHook.restype = wintypes.HANDLE
+        self._fg_cb = WinEventProcType(self._on_foreground_event)
+        self._fg_hook = user32.SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
-            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_SYSTEM_FOREGROUND,
             0,
-            self.win_event_cb,
+            self._fg_cb,
             0,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
 
+    def _ensure_location_hook(self, pid):
+        """Підписка на рух вікна лише для процесу HVK (а не всієї системи)."""
+        if pid == self._loc_pid:
+            return
+        user32 = ctypes.windll.user32
+        if self._loc_hook:
+            try:
+                user32.UnhookWinEvent(self._loc_hook)
+            except Exception:
+                pass
+            self._loc_hook = None
+        self._loc_pid = pid
+        if not pid:
+            return
+        self._loc_cb = WinEventProcType(self._on_location_event)
+        self._loc_hook = user32.SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            0,
+            self._loc_cb,
+            pid,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+
+    def _on_foreground_event(
+        self, hHook, event, hwnd, idObject, idChild, tid, ms
+    ):
+        if (
+            hwnd
+            and hwnd != self.bar_hwnd
+            and hwnd != self.hvk_hwnd
+            and hwnd != self.last_fg_hwnd
+        ):
+            self.last_fg_hwnd = hwnd
+            self.mods_down.clear()
+            self._reset_context_buffer(clear_history=True)
+
+    def _on_location_event(
+        self, hHook, event, hwnd, idObject, idChild, tid, ms
+    ):
+        if hwnd and hwnd == self.hvk_hwnd and idObject == 0:
+            self.root.after_idle(self._sync_position_fast)
+
+    # ---- стан --------------------------------------------------------------------------
     def _reset_context_buffer(self, clear_history=False):
         with self.state_lock:
             self.current_prefix = ""
             if clear_history:
                 self.context_words.clear()
             self.ai_request_id += 1
-        self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+            self.after_space = False
+            self.auto_space = False
+        self._ui(lambda: self.update_buttons([]))
 
     def exit_app(self):
-        if self.win_event_hook:
-            try:
-                ctypes.windll.user32.UnhookWinEvent(self.win_event_hook)
-            except Exception:
-                pass
+        user32 = ctypes.windll.user32
+        for h in (self._fg_hook, self._loc_hook):
+            if h:
+                try:
+                    user32.UnhookWinEvent(h)
+                except Exception:
+                    pass
         for listener in (self.kb_listener, self.mouse_listener):
             if listener:
                 try:
@@ -1267,28 +1536,51 @@ class HVKOverlayBar:
                 except Exception:
                     pass
         try:
+            self.predictor.close()
+        except Exception:
+            pass
+        try:
             self.root.destroy()
         except Exception:
             pass
         os._exit(0)
 
     def reopen_settings(self):
+        self.suspended = True
         self.root.withdraw()
         self.is_visible = False
         self.last_geometry = None
-        updated = show_setup_dialog(self.settings, force_open=True)
-        self.settings.update(updated)
-        new_num = max(
-            3, min(5, int(self.settings.get("num_suggestions", "3")))
-        )
-        if new_num != self.num_suggestions:
-            self.num_suggestions = new_num
-            self._build_suggestion_buttons()
-        self.predictor = SwiftPredictor(
-            self.settings.get("ua_dict_path", ""),
-            self.settings.get("en_dict_path", ""),
-        )
+        self._reset_context_buffer(clear_history=True)
+        try:
+            self.predictor.close()
+        except Exception:
+            pass
+        try:
+            updated = show_setup_dialog(
+                self.settings, force_open=True, parent=self.root
+            )
+            self.settings.update(updated)
+        finally:
+            new_num = max(
+                3, min(5, int(self.settings.get("num_suggestions", "3")))
+            )
+            if new_num != self.num_suggestions:
+                self.num_suggestions = new_num
+                self._build_suggestion_buttons()
+            self.learning = self.settings.get("learn_enabled", "1") == "1"
+            self.smart_punct = self.settings.get("smart_punct", "1") == "1"
+            self.learn_btn.config(
+                text="🧠" if self.learning else "⏸",
+                fg=ACCENT_COLOR if self.learning else "#FF8A80",
+            )
+            self.predictor = SwiftPredictor(
+                self.settings.get("ua_dict_path", ""),
+                self.settings.get("en_dict_path", ""),
+            )
+            self._ai_cache.clear()
+            self.suspended = False
 
+    # ---- позиціонування ---------------------------------------------------------
     def _apply_rect_geometry(self, rect):
         left, top, right, _ = rect
         width = right - left
@@ -1302,6 +1594,8 @@ class HVKOverlayBar:
             self.is_visible = True
 
     def _sync_position_fast(self):
+        if self.suspended:
+            return
         if self.hvk_hwnd and win32gui.IsWindowVisible(self.hvk_hwnd):
             try:
                 rect = win32gui.GetWindowRect(self.hvk_hwnd)
@@ -1311,34 +1605,42 @@ class HVKOverlayBar:
             except Exception:
                 pass
 
+    def _locate_hvk(self):
+        hwnd = self.hvk_hwnd
+        if hwnd:
+            try:
+                if win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd):
+                    rect = win32gui.GetWindowRect(hwnd)
+                    if (rect[2] - rect[0]) > 200 and (rect[3] - rect[1]) > 80:
+                        return hwnd, rect, self.hvk_pid
+            except Exception:
+                pass
+        now = time.monotonic()
+        if now - self._last_scan < 0.4:
+            return None, None, None
+        self._last_scan = now
+        return find_hvk_window()
+
     def _track_hvk_position(self):
-        fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
-        if (
-            fg_hwnd
-            and fg_hwnd != self.bar_hwnd
-            and fg_hwnd != self.hvk_hwnd
-            and fg_hwnd != self.last_fg_hwnd
-        ):
-            self.last_fg_hwnd = fg_hwnd
-            self._reset_context_buffer(clear_history=True)
-
-        active_lang = get_active_language()
-        if active_lang != self.current_lang:
-            self.current_lang = active_lang
-            self.lang_label.config(text="UA" if active_lang == "uk" else "EN")
-
-        hwnd, rect = find_hvk_window()
-        self.hvk_hwnd = hwnd
-        self.hvk_rect = rect
-        if rect:
-            self._apply_rect_geometry(rect)
-        else:
-            if self.is_visible:
+        if not self.suspended:
+            active_lang = get_active_language()
+            if active_lang != self.current_lang:
+                self.current_lang = active_lang
+                self.lang_label.config(
+                    text="UA" if active_lang == "uk" else "EN"
+                )
+            hwnd, rect, pid = self._locate_hvk()
+            self.hvk_hwnd, self.hvk_rect, self.hvk_pid = hwnd, rect, pid
+            self._ensure_location_hook(pid)
+            if rect:
+                self._apply_rect_geometry(rect)
+            elif self.is_visible:
                 self.root.withdraw()
                 self.is_visible = False
                 self.last_geometry = None
-        self.root.after(35, self._track_hvk_position)
+        self.root.after(120, self._track_hvk_position)
 
+    # ---- кнопки підказок ---------------------------------------------------------
     def _arrange_swift_slots(self, ranked_words):
         slots = [""] * self.num_suggestions
         center = self.num_suggestions // 2
@@ -1353,163 +1655,191 @@ class HVKOverlayBar:
                 slots[slot_idx] = ranked_words[rank_idx]
         return slots
 
-    def update_buttons(self, ranked_words, is_ai=False):
+    def update_buttons(self, ranked_words, ai_words=()):
         slots = self._arrange_swift_slots(ranked_words)
         center = self.num_suggestions // 2
+        ai_set = {w.lower() for w in ai_words}
         for i in range(self.num_suggestions):
             word = slots[i]
             self.current_suggestions[i] = word
-            if i == center and word:
-                fg_color = ACCENT_COLOR
+            if word and word.lower() in ai_set:
+                fg = AI_COLOR
+            elif i == center and word:
+                fg = ACCENT_COLOR
             else:
-                fg_color = ACCENT_COLOR if is_ai else TEXT_COLOR
-            self.buttons[i].config(text=word, fg=fg_color)
+                fg = TEXT_COLOR
+            self.buttons[i].config(text=word, fg=fg)
 
-    def fetch_ai_fallback_words(
-        self, recent_words, req_id, lang, existing_local
-    ):
+    # ---- AI-підказки (Gemini) --------------------------------------------------
+    def fetch_ai_fallback_words(self, recent_words, req_id, existing_local, caps):
         api_key = self.settings.get("gemini_api_key", "").strip()
         model = (
             self.settings.get("gemini_model", "gemini-2.5-flash").strip()
             or "gemini-2.5-flash"
         )
-
-        if not recent_words or not api_key:
-            return
-
+        words = [w for w in recent_words if w != BOS][-8:]
         needed = self.num_suggestions - len(existing_local)
-        if needed <= 0:
+        if not words or not api_key or needed <= 0:
             return
 
-        lang_name = (
-            "українською мовою"
-            if lang == "uk"
-            else "англійською мовою (English)"
-        )
-        phrase = " ".join(recent_words[-8:])
-        exclude_note = (
-            f" Не повторюй: {', '.join(existing_local)}."
-            if existing_local
-            else ""
-        )
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={api_key}"
-        )
-        prompt = (
-            f"Ти клавіатура SwiftKey. Написано: «{phrase}».\n"
-            f"Назви рівно {needed} наступних слова {lang_name}.{exclude_note}\n"
-            f"Виведи ТІЛЬКИ {needed} слів через кому без пояснень."
-        )
-        gen_cfg = {"temperature": 0.3, "maxOutputTokens": 100}
-        if "2.5" in model:
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        time.sleep(0.3)  # debounce: швидкий набір не засипає API запитами
+        if req_id != self.ai_request_id:
+            return
 
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": gen_cfg,
-        }
-        ai_words = []
-        try:
-            resp = requests.post(url, json=payload, timeout=5)
-            if resp.status_code == 200:
-                data = resp.json()
-                candidates = data.get("candidates", [])
-                if candidates:
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    raw = " ".join(p.get("text", "") for p in parts)
-                    parsed = [
-                        re.sub(r"[^\w'-]", "", w.strip())
-                        for w in re.split(r"[,;\n]+", raw)
-                    ]
-                    ai_words = [w.lower() for w in parsed if len(w) >= 1]
-        except Exception:
+        lang = detect_word_lang(words[-1])
+        lang_name = (
+            "українською мовою" if lang == "uk" else "англійською мовою (English)"
+        )
+        phrase = " ".join(words)
+        exclude = [w.split()[0] for w in existing_local]
+        cache_key = (phrase, lang, needed, tuple(exclude))
+        ai_words = self._ai_cache.get(cache_key)
+
+        if ai_words is None:
+            exclude_note = f" Не повторюй: {', '.join(exclude)}." if exclude else ""
+            prompt = (
+                f"Ти клавіатура SwiftKey. Написано: «{phrase}».\n"
+                f"Назви рівно {needed} наступних слова {lang_name}."
+                f"{exclude_note}\n"
+                f"Виведи ТІЛЬКИ {needed} слів через кому без пояснень."
+            )
+            gen_cfg = {"temperature": 0.3, "maxOutputTokens": 100}
+            if "2.5" in model:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": gen_cfg,
+            }
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent"
+            )
             ai_words = []
+            try:
+                resp = self.http.post(
+                    url,
+                    json=payload,
+                    headers={"x-goog-api-key": api_key},
+                    timeout=5,
+                )
+                if resp.status_code == 200:
+                    cands = resp.json().get("candidates", [])
+                    if cands:
+                        parts = cands[0].get("content", {}).get("parts", [])
+                        raw = " ".join(p.get("text", "") for p in parts)
+                        for tok in re.split(r"[,;\n]+", raw):
+                            w = re.sub(r"[^\w'-]", "", tok.strip()).lower()
+                            if w and " " not in w:
+                                ai_words.append(w)
+            except Exception:
+                ai_words = []
+            if ai_words:
+                if len(self._ai_cache) > 200:
+                    self._ai_cache.clear()
+                self._ai_cache[cache_key] = ai_words
 
         if not ai_words:
             return
 
         merged = list(existing_local)
-        seen = {w.lower() for w in merged}
+        seen = {w.split()[0].lower() for w in merged}
+        added = []
         for w in ai_words:
-            if w not in seen:
-                merged.append(w)
-                seen.add(w)
+            if w in seen:
+                continue
+            w_fmt = cap_first(w) if caps else w
+            merged.append(w_fmt)
+            added.append(w_fmt)
+            seen.add(w)
             if len(merged) >= self.num_suggestions:
                 break
 
         with self.state_lock:
-            if req_id == self.ai_request_id and self.current_prefix == "":
-                self.root.after(
-                    0, lambda: self.update_buttons(merged, is_ai=True)
-                )
+            valid = req_id == self.ai_request_id and not self.current_prefix
+        if valid:
+            self._ui(lambda: self.update_buttons(merged, ai_words=added))
 
-    def _trigger_next_word_prediction(self, recent_snapshot, req_id, lang):
-        local_ranked = self.predictor.get_swift_next_predictions(
-            recent_snapshot, limit=self.num_suggestions
-        )
-        self.root.after(
-            0,
-            lambda: self.update_buttons(
-                local_ranked, is_ai=bool(local_ranked)
-            ),
-        )
+    def _trigger_next_word_prediction(self, snapshot, req_id):
+        caps = bool(snapshot) and snapshot[-1] == BOS
+        local = self.predictor.predict_next(snapshot, limit=self.num_suggestions)
+        if caps:
+            local = [cap_first(w) for w in local]
+        self._ui(lambda: self.update_buttons(local))
 
-        if len(local_ranked) < self.num_suggestions:
-            api_key = self.settings.get("gemini_api_key", "").strip()
-            if api_key and recent_snapshot:
-                threading.Thread(
-                    target=self.fetch_ai_fallback_words,
-                    args=(recent_snapshot, req_id, lang, local_ranked),
-                    daemon=True,
-                ).start()
+        if (
+            len(local) < self.num_suggestions
+            and self.learning
+            and self.settings.get("gemini_api_key", "").strip()
+        ):
+            threading.Thread(
+                target=self.fetch_ai_fallback_words,
+                args=(snapshot, req_id, local, caps),
+                daemon=True,
+            ).start()
+
+    # ---- контекст / навчання --------------------------------------------------
+    def _append_context_locked(self, tok):
+        if self.learning:
+            self.predictor.learn(tok, self.context_words[-3:])
+        self.context_words.append(tok)
+        if len(self.context_words) > CONTEXT_LIMIT:
+            del self.context_words[0]
+
+    def _commit_word(self, word, boundary):
+        """boundary: space | sentence | punct | other"""
+        tok = clean_token(word) if word else ""
+        with self.state_lock:
+            self.current_prefix = ""
+            if tok:
+                self._append_context_locked(tok)
+            if boundary == "sentence" and (
+                not self.context_words or self.context_words[-1] != BOS
+            ):
+                if self.context_words:
+                    self.context_words.append(BOS)
+            self.ai_request_id += 1
+            req_id = self.ai_request_id
+            snapshot = list(self.context_words)
+
+        if boundary in ("space", "sentence") and snapshot:
+            self._trigger_next_word_prediction(snapshot, req_id)
+        else:
+            self._ui(lambda: self.update_buttons([]))
 
     def on_suggestion_click(self, idx):
         chosen = self.current_suggestions[idx]
         if not chosen:
             return
-        lang = self.predictor._detect_word_lang(chosen)
-        chosen_tokens = chosen.split()
+        tokens = [clean_token(t) for t in chosen.split()]
+        tokens = [t for t in tokens if t]
 
         with self.state_lock:
             typed = self.current_prefix
             self.current_prefix = ""
-            for tok in chosen_tokens:
-                p1 = (
-                    self.context_words[-1]
-                    if len(self.context_words) >= 1
-                    else None
-                )
-                p2 = (
-                    self.context_words[-2]
-                    if len(self.context_words) >= 2
-                    else None
-                )
-                self.predictor.learn_sequence(
-                    tok, prev_word=p1, prev_prev_word=p2
-                )
-                self.context_words.append(tok)
-                if len(self.context_words) > 15:
-                    self.context_words.pop(0)
+            for tok in tokens:
+                self._append_context_locked(tok)
             self.ai_request_id += 1
             req_id = self.ai_request_id
-            recent_snapshot = list(self.context_words)
+            snapshot = list(self.context_words)
+            self.after_space = True
+            self.auto_space = self.smart_punct
 
         self.is_injecting = True
         try:
-            if typed and chosen.lower().startswith(typed.lower()):
-                tail = chosen[len(typed) :] + " "
-                paste_text_instantly(tail, backspace_count=0)
+            if typed and chosen.startswith(typed):
+                paste_text_instantly(chosen[len(typed):] + " ")
             else:
                 paste_text_instantly(chosen + " ", backspace_count=len(typed))
         finally:
-            self.root.after(60, lambda: setattr(self, "is_injecting", False))
+            self.root.after(80, lambda: setattr(self, "is_injecting", False))
 
-        self._trigger_next_word_prediction(recent_snapshot, req_id, lang)
+        self._trigger_next_word_prediction(snapshot, req_id)
 
+    # ---- вхідні події ------------------------------------------------------------
     def _is_point_in_hvk_or_bar(self, x, y):
-        if self.hvk_rect:
-            l, t, r, b = self.hvk_rect
+        rect = self.hvk_rect
+        if rect:
+            l, t, r, b = rect
             if l <= x <= r and t <= y <= b:
                 return True
         if self.is_visible and self.bar_hwnd:
@@ -1522,7 +1852,7 @@ class HVKOverlayBar:
         return False
 
     def on_mouse_click(self, x, y, button, pressed):
-        if not pressed:
+        if not pressed or self.suspended:
             return
         if not self._is_point_in_hvk_or_bar(x, y):
             self._reset_context_buffer(clear_history=True)
@@ -1546,59 +1876,59 @@ class HVKOverlayBar:
         if user32.GetKeyState(0x14) & 0x0001:
             key_state[0x14] = 0x01
         buf = ctypes.create_unicode_buffer(8)
-        res = user32.ToUnicodeEx(vk, scan_code, key_state, buf, len(buf), 0, hkl)
+        # прапорець 4: не змінювати стан «мертвих» клавіш у системі
+        res = user32.ToUnicodeEx(vk, scan_code, key_state, buf, len(buf), 4, hkl)
         if res == 1:
             return buf.value[0]
         return ""
 
-    def _commit_word(self, finished_word, trigger_next=True):
-        with self.state_lock:
-            self.current_prefix = ""
-            if finished_word:
-                p1 = (
-                    self.context_words[-1]
-                    if len(self.context_words) >= 1
-                    else None
-                )
-                p2 = (
-                    self.context_words[-2]
-                    if len(self.context_words) >= 2
-                    else None
-                )
-                self.predictor.learn_sequence(
-                    finished_word, prev_word=p1, prev_prev_word=p2
-                )
-                self.context_words.append(finished_word)
-                if len(self.context_words) > 15:
-                    self.context_words.pop(0)
-            self.ai_request_id += 1
-            req_id = self.ai_request_id
-            recent_snapshot = list(self.context_words)
+    def _show_prefix_matches(self, prefix, ctx):
+        cap_start = bool(ctx) and ctx[-1] == BOS
+        matches = self.predictor.get_prefix_matches(
+            prefix,
+            context_words=ctx,
+            limit=self.num_suggestions,
+            cap_start=cap_start,
+        )
+        self._ui(lambda: self.update_buttons(matches))
 
-        if trigger_next and recent_snapshot:
-            lang = self.predictor._detect_word_lang(recent_snapshot[-1])
-            self._trigger_next_word_prediction(recent_snapshot, req_id, lang)
-        elif not recent_snapshot:
-            self.root.after(0, lambda: self.update_buttons([], is_ai=False))
+    def _fix_spacing_after_suggestion(self, punct):
+        """Після підказки стоїть пробіл: «слово ,» → «слово, »."""
+
+        def fix():
+            self.is_injecting = True
+            try:
+                paste_text_instantly(punct + " ", backspace_count=2)
+            finally:
+                threading.Timer(
+                    0.1, lambda: setattr(self, "is_injecting", False)
+                ).start()
+
+        threading.Timer(0.03, fix).start()
+
+    def on_key_release(self, key):
+        self.mods_down.discard(key)
 
     def on_key_press(self, key):
-        if self.is_injecting:
+        if self.suspended or self.is_injecting:
+            return
+        if key in self._mod_keys:
+            self.mods_down.add(key)
+            return
+        if key in self._shift_keys:
             return
 
-        nav_keys = (
-            keyboard.Key.left,
-            keyboard.Key.right,
-            keyboard.Key.up,
-            keyboard.Key.down,
-            keyboard.Key.home,
-            keyboard.Key.end,
-            keyboard.Key.page_up,
-            keyboard.Key.page_down,
-            keyboard.Key.esc,
-            keyboard.Key.tab,
-            keyboard.Key.delete,
-        )
-        if key in nav_keys:
+        shortcut = bool(self.mods_down) and self._altgr not in self.mods_down
+        if shortcut:
+            self._reset_context_buffer(clear_history=False)
+            return
+
+        auto_space = self.auto_space
+        after_space = self.after_space
+        self.auto_space = False
+        self.after_space = False
+
+        if key in self._nav_keys:
             self._reset_context_buffer(clear_history=False)
             return
 
@@ -1606,59 +1936,64 @@ class HVKOverlayBar:
             with self.state_lock:
                 if self.current_prefix:
                     self.current_prefix = self.current_prefix[:-1]
-                    prefix_snapshot = self.current_prefix
-                else:
-                    prefix_snapshot = ""
-                ctx_snapshot = list(self.context_words)
-
-            if prefix_snapshot:
-                matches = self.predictor.get_prefix_matches(
-                    prefix_snapshot,
-                    context_words=ctx_snapshot,
-                    limit=self.num_suggestions,
-                )
-                self.root.after(
-                    0, lambda: self.update_buttons(matches, is_ai=False)
-                )
+                elif (
+                    after_space
+                    and self.context_words
+                    and self.context_words[-1] != BOS
+                ):
+                    # як у SwiftKey: Backspace після пробілу знову відкриває слово
+                    self.current_prefix = self.context_words.pop()
+                prefix = self.current_prefix
+                ctx = list(self.context_words)
+                self.ai_request_id += 1
+            if prefix:
+                self._show_prefix_matches(prefix, ctx)
             else:
-                self.root.after(
-                    0, lambda: self.update_buttons([], is_ai=False)
-                )
+                self._ui(lambda: self.update_buttons([]))
             return
 
         if key in (keyboard.Key.space, keyboard.Key.enter):
             with self.state_lock:
-                finished_word = self.current_prefix.strip()
-            self._commit_word(finished_word, trigger_next=True)
+                word = self.current_prefix
+            is_enter = key == keyboard.Key.enter
+            self._commit_word(word, "sentence" if is_enter else "space")
+            self.after_space = (not is_enter) and bool(word)
             return
 
         ch = self._extract_char_from_key(key)
         if not ch:
             return
 
-        if ch in (",", ".", "!", "?", ";", ":"):
+        if ch in SENT_END or ch in MID_PUNCT:
+            if auto_space:
+                self._fix_spacing_after_suggestion(ch)
             with self.state_lock:
-                finished_word = self.current_prefix.strip()
-            self._commit_word(finished_word, trigger_next=False)
+                word = self.current_prefix
+            self._commit_word(word, "sentence" if ch in SENT_END else "punct")
             return
 
-        if re.match(r"[а-яА-ЯіІїЇєЄґҐa-zA-Z'-]", ch):
+        if WORD_CHAR_RE.fullmatch(ch):
             with self.state_lock:
-                self.current_prefix += ch
-                prefix_snapshot = self.current_prefix
-                ctx_snapshot = list(self.context_words)
+                if not self.current_prefix and ch in "'’ʼ-":
+                    prefix = ""
+                else:
+                    self.current_prefix += ch
+                    prefix = self.current_prefix
+                ctx = list(self.context_words)
                 self.ai_request_id += 1
-            matches = self.predictor.get_prefix_matches(
-                prefix_snapshot,
-                context_words=ctx_snapshot,
-                limit=self.num_suggestions,
-            )
-            self.root.after(
-                0, lambda: self.update_buttons(matches, is_ai=False)
-            )
+            if prefix:
+                self._show_prefix_matches(prefix, ctx)
+            return
+
+        # цифри, дужки та інші символи завершують слово
+        with self.state_lock:
+            word = self.current_prefix
+        self._commit_word(word, "other")
 
     def run(self):
-        self.kb_listener = keyboard.Listener(on_press=self.on_key_press)
+        self.kb_listener = keyboard.Listener(
+            on_press=self.on_key_press, on_release=self.on_key_release
+        )
         self.kb_listener.daemon = True
         self.kb_listener.start()
 
@@ -1670,6 +2005,10 @@ class HVKOverlayBar:
 
 
 if __name__ == "__main__":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
     settings = load_config()
     settings = show_setup_dialog(settings, force_open=False)
     predictor = SwiftPredictor(
