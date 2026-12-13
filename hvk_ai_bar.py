@@ -1,8 +1,12 @@
 import bisect
+import bz2
 import configparser
 import ctypes
 from ctypes import wintypes
+import functools
 import heapq
+import logging
+import logging.handlers
 import os
 import queue
 import re
@@ -24,7 +28,65 @@ if getattr(sys, "frozen", False):
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
+
+
+def _writable_dir(path):
+    """True, якщо в теці можна створювати файли (Program Files - зазвичай ні)."""
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".hvk_write_test")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("x")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+APPDATA_DIR = os.path.join(
+    os.environ.get("APPDATA") or os.path.expanduser("~"), "HVK_AI_Bar"
+)
+# Дані (конфіг, база, словники) лежать поруч із програмою, а якщо там
+# заборонено писати - у %APPDATA%\HVK_AI_Bar.
+DATA_DIR = BASE_DIR if _writable_dir(BASE_DIR) else APPDATA_DIR
+CONFIG_PATH = os.path.join(DATA_DIR, "config.ini")
+LEGACY_CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
+
+log = logging.getLogger("hvk_ai_bar")
+
+
+def setup_logging():
+    """Журнал помилок. Набраний текст у журнал НЕ пишеться."""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            os.path.join(DATA_DIR, "hvk_ai_bar.log"),
+            maxBytes=300_000,
+            backupCount=1,
+            encoding="utf-8",
+        )
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+        )
+        log.addHandler(handler)
+    except OSError:
+        log.addHandler(logging.NullHandler())
+    log.setLevel(logging.INFO)
+
+
+def guarded(fn):
+    """Виняток у callback pynput зупиняє слухача назавжди - не допускаємо."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            log.exception("%s failed", getattr(fn, "__name__", "callback"))
+            return None
+
+    return wrapper
+
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_REG_NAME = "HVK_AI_Bar"
 
@@ -92,7 +154,19 @@ NG_USER_INC = 5
 NG_STARTER = 8
 LEARN_NEW_FREQ = 60
 LEARN_BOOST = 40
-MAX_NGRAMS = 300000
+MAX_NGRAMS = 250000
+SMOOTH_K = 8              # згладжування n-грам користувача
+CORPUS_K = 3              # згладжування n-грам корпусу
+USER_MIX = 0.7            # вага особистих n-грам у суміші
+CORPUS_MIX = 0.45         # вага n-грам корпусу
+RECENT_WINDOW = 60        # скільки останніх слів вважаємо «свіжими»
+RECENT_BONUS = 400
+WORD_FREQ_CAP = 20000
+NG_IMPORT_INC = 2         # вага n-грам при імпорті тексту
+CORPUS_FILE = "hvk_corpus.db"
+CORPUS_MAX_SENTENCES = 120000
+# Tatoeba перенасичена прикладами про «Тома» і «Мері» - такі речення пропускаємо
+CORPUS_SKIP_TOKENS = {"tom", "mary", "tom's", "mary's", "том", "мері"}
 CONTEXT_LIMIT = 30
 SENT_END = ".!?"
 MID_PUNCT = ",;:"
@@ -250,6 +324,90 @@ class INPUT(ctypes.Structure):
     ]
 
 
+_USER32 = None
+
+
+def _u32():
+    """Власний екземпляр user32 з правильними сигнатурами (64-біт safe).
+    Окремий WinDLL, щоб не змінювати argtypes, які виставляє pynput."""
+    global _USER32
+    if _USER32 is None:
+        u = ctypes.WinDLL("user32")
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetParent.argtypes = [wintypes.HWND]
+        u.GetParent.restype = wintypes.HWND
+        u.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        u.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+        u.GetKeyboardLayout.restype = wintypes.HKL
+        u.MapVirtualKeyExW.argtypes = [
+            wintypes.UINT,
+            wintypes.UINT,
+            wintypes.HKL,
+        ]
+        u.MapVirtualKeyExW.restype = wintypes.UINT
+        u.ToUnicodeEx.argtypes = [
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_ubyte),
+            wintypes.LPWSTR,
+            ctypes.c_int,
+            wintypes.UINT,
+            wintypes.HKL,
+        ]
+        u.ToUnicodeEx.restype = ctypes.c_int
+        u.GetKeyState.argtypes = [ctypes.c_int]
+        u.GetKeyState.restype = ctypes.c_short
+        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u.GetAsyncKeyState.restype = ctypes.c_short
+        u.SendInput.argtypes = [
+            wintypes.UINT,
+            ctypes.POINTER(INPUT),
+            ctypes.c_int,
+        ]
+        u.SendInput.restype = wintypes.UINT
+        u.SetWinEventHook.argtypes = [
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HMODULE,
+            WinEventProcType,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+        ]
+        u.SetWinEventHook.restype = wintypes.HANDLE
+        u.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+        u.UnhookWinEvent.restype = wintypes.BOOL
+        _USER32 = u
+    return _USER32
+
+
+VK_LCTRL, VK_RCTRL, VK_LALT, VK_RALT = 0xA2, 0xA3, 0xA4, 0xA5
+VK_LWIN, VK_RWIN = 0x5B, 0x5C
+
+
+def shortcut_active():
+    """True, якщо затиснуто Ctrl/Alt/Win (але не AltGr). Читаємо реальний стан
+    клавіш, а не ведемо власний набір: пропущений keyup не «залипає»."""
+    try:
+        u = _u32()
+        down = lambda vk: bool(u.GetAsyncKeyState(vk) & 0x8000)
+        lctrl, rctrl = down(VK_LCTRL), down(VK_RCTRL)
+        lalt, ralt = down(VK_LALT), down(VK_RALT)
+        if down(VK_LWIN) or down(VK_RWIN):
+            return True
+        altgr = ralt and lctrl and not rctrl
+        if altgr:
+            return False
+        return lctrl or rctrl or lalt or ralt
+    except Exception:
+        return False
+
+
 # ----------------------------------------------------------------------------
 # Допоміжні функції
 # ----------------------------------------------------------------------------
@@ -326,10 +484,10 @@ def set_autostart(enable):
 
 def get_active_language():
     try:
-        user32 = ctypes.windll.user32
+        user32 = _u32()
         hwnd = user32.GetForegroundWindow()
         thread_id = user32.GetWindowThreadProcessId(hwnd, None)
-        klid = user32.GetKeyboardLayout(thread_id)
+        klid = user32.GetKeyboardLayout(thread_id) or 0
         return "uk" if (klid & 0xFFFF) == 0x0422 else "en"
     except Exception:
         return "uk"
@@ -356,7 +514,9 @@ def paste_text_instantly(text_to_paste, backspace_count=0):
     if not events:
         return
     arr = (INPUT * len(events))(*events)
-    ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+    sent = _u32().SendInput(len(events), arr, ctypes.sizeof(INPUT))
+    if sent != len(events):
+        log.warning("SendInput: sent %s of %s events", sent, len(events))
 
 
 # ----------------------------------------------------------------------------
@@ -364,10 +524,11 @@ def paste_text_instantly(text_to_paste, backspace_count=0):
 # ----------------------------------------------------------------------------
 def load_config():
     data = dict(DEFAULTS)
-    cfg = configparser.ConfigParser()
-    if os.path.exists(CONFIG_PATH):
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg_file = CONFIG_PATH if os.path.exists(CONFIG_PATH) else LEGACY_CONFIG_PATH
+    if os.path.exists(cfg_file):
         try:
-            cfg.read(CONFIG_PATH, encoding="utf-8")
+            cfg.read(cfg_file, encoding="utf-8")
             if "SETTINGS" in cfg:
                 data.update(dict(cfg["SETTINGS"]))
         except Exception:
@@ -381,7 +542,7 @@ def load_config():
 
 
 def save_config(settings_dict):
-    cfg = configparser.ConfigParser()
+    cfg = configparser.ConfigParser(interpolation=None)
     cfg["SETTINGS"] = {k: str(v) for k, v in settings_dict.items()}
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         cfg.write(f)
@@ -389,11 +550,14 @@ def save_config(settings_dict):
 
 def resolve_db_path(ua_dict_path, en_dict_path):
     ref_path = ua_dict_path or en_dict_path
-    if ref_path and os.path.isdir(os.path.dirname(ref_path)):
-        storage_dir = os.path.dirname(ref_path)
-    else:
-        storage_dir = BASE_DIR
-    return os.path.join(storage_dir, "hvk_context_memory.db")
+    candidates = []
+    if ref_path:
+        candidates.append(os.path.dirname(os.path.abspath(ref_path)))
+    candidates.append(DATA_DIR)
+    for d in candidates:
+        if os.path.isdir(d) and _writable_dir(d):
+            return os.path.join(d, "hvk_context_memory.db")
+    return os.path.join(DATA_DIR, "hvk_context_memory.db")
 
 
 def init_schema(conn):
@@ -406,6 +570,11 @@ def init_schema(conn):
         "CREATE TABLE IF NOT EXISTS ngrams "
         "(ctx TEXT, next TEXT, freq INTEGER, PRIMARY KEY (ctx, next))"
     )
+    c.execute("CREATE TABLE IF NOT EXISTS blocked (word TEXT PRIMARY KEY)")
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS word_case "
+        "(word TEXT PRIMARY KEY, cap INTEGER, low INTEGER)"
+    )
     conn.commit()
 
 
@@ -416,11 +585,12 @@ def clear_learned_memory(ua_dict_path, en_dict_path):
     conn = sqlite3.connect(db_path)
     try:
         init_schema(conn)
-        conn.execute("DELETE FROM user_words")
-        conn.execute("DELETE FROM ngrams")
-        for old in ("word_pairs", "word_trigrams"):
+        for table in (
+            "user_words", "ngrams", "blocked", "word_case",
+            "word_pairs", "word_trigrams",
+        ):
             try:
-                conn.execute(f"DELETE FROM {old}")
+                conn.execute(f"DELETE FROM {table}")
             except sqlite3.Error:
                 pass
         conn.commit()
@@ -596,9 +766,11 @@ def build_en_scores(progress_cb=None):
 
 def _write_dic(path, scores):
     ordered = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         for w, weight in ordered:
             f.write(f"{w}\t{weight}\n")
+    os.replace(tmp, path)
 
 
 def _seed_context_db(db_path):
@@ -643,8 +815,13 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
     """Будує best_uk_custom.dic і best_en_custom.dic (слово<TAB>вага) та
     стартову базу фраз. Повертає dict з шляхами й кількістю слів.
     Якщо одне з джерел недоступне - решта все одно зберігається."""
-    os.makedirs(target_dir, exist_ok=True)
-    result = {"uk_path": "", "en_path": "", "uk_count": 0, "en_count": 0}
+    if not _writable_dir(target_dir):
+        target_dir = DATA_DIR
+        os.makedirs(target_dir, exist_ok=True)
+    result = {
+        "uk_path": "", "en_path": "", "uk_count": 0, "en_count": 0,
+        "corpus_rows": 0,
+    }
 
     uk_scores = build_uk_scores(progress_cb)
     if uk_scores:
@@ -666,7 +843,219 @@ def download_and_build_best_dict(target_dir, progress_cb=None):
     if progress_cb:
         progress_cb("Формування бази контексту...")
     _seed_context_db(os.path.join(target_dir, "hvk_context_memory.db"))
+
+    # Корпус речень - необов'язковий: без нього все працює, просто з меншою
+    # «попередньою освітою» у передбаченні фраз.
+    try:
+        if progress_cb:
+            progress_cb("Корпус: завантаження речень (Tatoeba)...")
+        sources = {
+            lang: _safe_iter(iter_tatoeba_sentences(code))
+            for lang, code in CORPUS_CODES.items()
+        }
+        result["corpus_rows"] = build_corpus_db(
+            os.path.join(target_dir, CORPUS_FILE), sources, progress_cb
+        )
+    except Exception:
+        log.exception("corpus build failed")
     return result
+
+
+# ----------------------------------------------------------------------------
+# Попередньо навчена мовна модель (корпус речень) + імпорт власних текстів
+# ----------------------------------------------------------------------------
+TATOEBA_URL = (
+    "https://downloads.tatoeba.org/exports/per_language/"
+    "{code}/{code}_sentences.tsv.bz2"
+)
+CORPUS_CODES = {"uk": "ukr", "en": "eng"}
+SENT_TOKEN_RE = re.compile(r"[a-zа-яіїєґ'’ʼ-]+")
+URL_RE = re.compile(r"https?://\S+|www\.\S+|\S+@\S+\.\S+|[@#]\w+")
+
+
+def sentence_tokens(text):
+    """Речення -> список очищених слів (нижній регістр)."""
+    out = []
+    for m in SENT_TOKEN_RE.findall(text.lower().translate(APOS_TABLE)):
+        tok = clean_token(m)
+        if tok:
+            out.append(tok)
+    return out
+
+
+def _usable_sentence(toks):
+    if not (2 <= len(toks) <= 30):
+        return False
+    for t in toks:
+        if not valid_len(t) or BAD_CHARS_RE.search(t) or t in CORPUS_SKIP_TOKENS:
+            return False
+    return True
+
+
+def iter_tatoeba_sentences(code, max_lines=CORPUS_MAX_SENTENCES, timeout=30):
+    """Стрімить .tsv.bz2 і віддає речення, не вантажачи весь файл."""
+    resp = requests.get(
+        TATOEBA_URL.format(code=code), stream=True, timeout=timeout
+    )
+    try:
+        if resp.status_code != 200:
+            return
+        dec = bz2.BZ2Decompressor()
+        buf = b""
+        count = 0
+        for chunk in resp.iter_content(65536):
+            try:
+                data = dec.decompress(chunk)
+            except (OSError, EOFError, ValueError):
+                break
+            buf += data
+            lines = buf.split(b"\n")
+            buf = lines.pop()
+            for line in lines:
+                parts = line.decode("utf-8", "replace").rstrip("\r").split("\t")
+                if len(parts) >= 3:
+                    yield parts[2]
+                    count += 1
+                    if count >= max_lines:
+                        return
+            if dec.eof:
+                break
+    finally:
+        resp.close()
+
+
+def _safe_iter(gen):
+    """Помилка мережі посеред стріму не повинна валити всю збірку."""
+    try:
+        yield from gen
+    except Exception:
+        log.exception("corpus source failed")
+
+
+def build_corpus_db(db_path, sentences_by_lang, progress_cb=None):
+    """Рахує n-грами (контекст 1-3 слова -> наступне) і пише у SQLite.
+    Рядки з частотою < 2 відкидаються. Повертає кількість рядків."""
+    tmp = db_path + ".tmp"
+    for suffix in ("", "-journal"):
+        try:
+            os.remove(tmp + suffix)
+        except OSError:
+            pass
+    conn = sqlite3.connect(tmp)
+    rows = 0
+    try:
+        conn.execute("PRAGMA journal_mode=OFF")
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.execute(
+            "CREATE TABLE corpus (ctx TEXT NOT NULL, next TEXT NOT NULL, "
+            "freq INTEGER NOT NULL, PRIMARY KEY (ctx, next)) WITHOUT ROWID"
+        )
+        upsert = (
+            "INSERT INTO corpus (ctx, next, freq) VALUES (?, ?, ?) "
+            "ON CONFLICT(ctx, next) DO UPDATE SET freq = freq + excluded.freq"
+        )
+        batch = {}
+
+        def flush():
+            conn.executemany(
+                upsert, [(c, n, f) for (c, n), f in batch.items()]
+            )
+            batch.clear()
+
+        used = 0
+        for lang, sentences in sentences_by_lang.items():
+            for text in sentences:
+                toks = sentence_tokens(text)
+                if not _usable_sentence(toks):
+                    continue
+                seq = [BOS] + toks
+                for i in range(1, len(seq)):
+                    for n in (1, 2, 3):
+                        if i - n < 0:
+                            break
+                        key = (" ".join(seq[i - n:i]), seq[i])
+                        batch[key] = batch.get(key, 0) + 1
+                used += 1
+                if used % 5000 == 0:
+                    flush()
+                    conn.commit()
+                    if progress_cb:
+                        progress_cb(f"Корпус: оброблено {used} речень...")
+        flush()
+        conn.commit()
+        conn.execute("DELETE FROM corpus WHERE freq < 2")
+        conn.execute(
+            "CREATE TABLE corpus_tot (ctx TEXT PRIMARY KEY, tot INTEGER NOT NULL) "
+            "WITHOUT ROWID"
+        )
+        conn.execute(
+            "INSERT INTO corpus_tot SELECT ctx, SUM(freq) FROM corpus GROUP BY ctx"
+        )
+        conn.commit()
+        rows = conn.execute("SELECT COUNT(*) FROM corpus").fetchone()[0]
+        conn.execute("VACUUM")  # без цього видалені рядки лишають файл величезним
+    finally:
+        conn.close()
+    if rows == 0:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return 0
+    os.replace(tmp, db_path)
+    return rows
+
+
+def import_text_into_db(db_path, text, max_chars=20_000_000):
+    """Навчання зі свого тексту (експорт чатів, листи). Вагу має меншу, ніж
+    живий набір. Повертає (кількість слів, кількість n-грам)."""
+    text = URL_RE.sub(" ", text[:max_chars])
+    word_counts = {}
+    ng = {}
+    for sentence in re.split(r"[.!?\u2026\n\r]+", text):
+        toks = [
+            t
+            for t in sentence_tokens(sentence)
+            if valid_len(t) and not BAD_CHARS_RE.search(t)
+        ]
+        if not toks:
+            continue
+        seq = [BOS] + toks[:60]
+        for i in range(1, len(seq)):
+            w = seq[i]
+            word_counts[w] = word_counts.get(w, 0) + 1
+            for n in (1, 2, 3):
+                if i - n < 0:
+                    break
+                key = (" ".join(seq[i - n:i]), w)
+                ng[key] = ng.get(key, 0) + NG_IMPORT_INC
+        if len(ng) > 1_500_000:  # не даємо розростатись: прибираємо одиничні
+            ng = {k: v for k, v in ng.items() if v > NG_IMPORT_INC}
+    word_rows = [
+        (w, LEARN_NEW_FREQ + min(c, 40) * 10)
+        for w, c in word_counts.items()
+        if c >= 2
+    ]
+    ng_rows = [(k[0], k[1], f) for k, f in ng.items() if f >= 2 * NG_IMPORT_INC]
+    ng_rows.sort(key=lambda r: -r[2])
+    ng_rows = ng_rows[:150000]
+    conn = sqlite3.connect(db_path)
+    try:
+        init_schema(conn)
+        conn.executemany(
+            "INSERT INTO user_words (word, freq) VALUES (?, ?) "
+            "ON CONFLICT(word) DO UPDATE SET freq = MAX(freq, excluded.freq)",
+            word_rows,
+        )
+        conn.executemany(
+            "INSERT INTO ngrams (ctx, next, freq) VALUES (?, ?, ?) "
+            "ON CONFLICT(ctx, next) DO UPDATE SET freq = MAX(freq, excluded.freq)",
+            ng_rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return len(word_rows), len(ng_rows)
 
 
 # ----------------------------------------------------------------------------
@@ -774,19 +1163,27 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
     result = {}
     cancelled = {"flag": False}
     msgs = queue.Queue()
+    busy = {"n": 0}  # скільки фонових операцій зараз виконується
 
     def on_close():
+        if busy["n"]:
+            status_var.set("Зачекайте: триває завантаження/навчання...")
+            return
         cancelled["flag"] = True
         dialog.destroy()
 
     dialog.protocol("WM_DELETE_WINDOW", on_close)
 
     def poll():
-        try:
-            while True:
-                msgs.get_nowait()()
-        except queue.Empty:
-            pass
+        while True:
+            try:
+                fn = msgs.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception:
+                log.exception("dialog callback failed")
         try:
             if dialog.winfo_exists():
                 dialog.after(100, poll)
@@ -891,9 +1288,10 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
         if cur_ua and os.path.isdir(os.path.dirname(cur_ua)):
             target_dir = os.path.dirname(cur_ua)
         else:
-            target_dir = BASE_DIR
+            target_dir = DATA_DIR
         dl_btn.config(state="disabled")
         save_btn.config(state="disabled")
+        busy["n"] += 1
 
         def worker():
             try:
@@ -914,14 +1312,23 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
                         parts.append(f"EN: {res['en_count']}")
                     else:
                         parts.append("EN: не завантажено")
-                    status_var.set("Готово! Слів - " + ", ".join(parts))
+                    rows = res.get("corpus_rows", 0)
+                    parts.append(
+                        f"корпус фраз: {rows}" if rows else "корпус фраз: немає"
+                    )
+                    status_var.set("Готово! " + ", ".join(parts))
+                    busy["n"] -= 1
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
                 msgs.put(on_done)
             except Exception as err:
+                log.exception("dictionary download failed")
+                err_text = str(err)  # `err` зникає після блоку except
+
                 def on_err():
-                    status_var.set(f"Помилка: {err}")
+                    status_var.set(f"Помилка: {err_text}")
+                    busy["n"] -= 1
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
@@ -959,7 +1366,13 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
         new_cfg["num_suggestions"] = num_var.get().strip()
         new_cfg["learn_enabled"] = "1" if learn_var.get() else "0"
         new_cfg["smart_punct"] = "1" if punct_var.get() else "0"
-        save_config(new_cfg)
+        try:
+            save_config(new_cfg)
+        except (OSError, ValueError) as err:
+            messagebox.showerror(
+                "Помилка", f"Не вдалося зберегти налаштування:\n{err}", parent=dialog
+            )
+            return
         set_autostart(autostart_var.get())
         result.update(new_cfg)
         dialog.destroy()
@@ -985,13 +1398,61 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
     )
     save_btn.pack(side="right", ipadx=14, ipady=5)
 
+    def on_import_text():
+        path = filedialog.askopenfilename(
+            parent=dialog,
+            title="Текст для навчання (експорт чатів, листи)",
+            filetypes=[
+                ("Текст", "*.txt;*.md;*.csv;*.json;*.log"),
+                ("Усі файли", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(20_000_000)
+        except OSError as err:
+            status_var.set(f"Не вдалося прочитати файл: {err}")
+            return
+        text = SwiftPredictor._decode_dic_bytes(raw)
+        db = resolve_db_path(ua_var.get().strip(), en_var.get().strip())
+        import_btn.config(state="disabled")
+        status_var.set("Навчання з файлу...")
+        busy["n"] += 1
+
+        def worker():
+            try:
+                words, grams = import_text_into_db(db, text)
+                msg = f"Навчено: {words} слів, {grams} фраз з файлу."
+            except Exception as err:
+                log.exception("import failed")
+                msg = f"Помилка імпорту: {err}"
+
+            def done():
+                status_var.set(msg)
+                busy["n"] -= 1
+                import_btn.config(state="normal")
+
+            msgs.put(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     _flat_button(
         btn_row2, "Скинути навчену пам'ять", on_reset_memory, fg="#FF8A80"
     ).pack(side="left", ipady=4)
+    import_btn = _flat_button(
+        btn_row2, "Навчити з текстового файлу...", on_import_text
+    )
+    import_btn.pack(side="left", padx=(8, 0), ipady=4)
 
     dialog.after(100, poll)
     if parent:
-        dialog.grab_set()
+        try:
+            dialog.wait_visibility()
+            dialog.grab_set()
+        except tk.TclError:
+            pass
         dialog.wait_window(dialog)
     else:
         dialog.mainloop()
@@ -1005,27 +1466,39 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
 # Предиктор (n-грами 2/3/4 + словник + нечіткий пошук)
 # ----------------------------------------------------------------------------
 class SwiftPredictor:
+    """Мовна модель: словник + n-грами користувача + n-грами корпусу
+    (SQLite, читається на льоту) + кеш недавніх слів + регістр слів."""
+
     def __init__(self, ua_dict_path, en_dict_path):
         self.ua_dict_path = ua_dict_path
         self.en_dict_path = en_dict_path
         self.db_path = resolve_db_path(ua_dict_path, en_dict_path)
         self.storage_dir = os.path.dirname(self.db_path)
+        self.corpus_path = os.path.join(self.storage_dir, CORPUS_FILE)
 
         self.lock = threading.RLock()
         self.freq = {"uk": {}, "en": {}}
         self.display = {"uk": {}, "en": {}}
         self.sorted_words = {"uk": [], "en": []}
         self._bucket_cache = {}
+        self._top_cache = {}
         self.ngrams = {}
         self.ngram_tot = {}
         self.pending = {}
+        self.blocked = set()
+        self.case_votes = {}
+        self.recent = {}
+        self._seq = 0
+        self.corpus_conn = None
+        self._corpus_cache = {}
 
         self._load()
+        self._open_corpus()
         self.db_q = queue.Queue()
         self._writer = threading.Thread(target=self._writer_loop, daemon=True)
         self._writer.start()
 
-    # ---- завантаження ----------------------------------------------------
+    # ---- допоміжні статичні --------------------------------------------------
     @staticmethod
     def _detect_word_lang(word):
         return detect_word_lang(word)
@@ -1034,6 +1507,7 @@ class SwiftPredictor:
     def _clean_token(word):
         return clean_token(word)
 
+    # ---- словник ----------------------------------------------------------------
     def _set_word(self, lang, w, f, keep_max=False, insort=True):
         cur = self.freq[lang].get(w)
         if cur is None:
@@ -1045,18 +1519,31 @@ class SwiftPredictor:
             self.freq[lang][w] = f
             self._bucket_cache.pop((lang, w[0]), None)
 
+    @staticmethod
+    def _decode_dic_bytes(raw):
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return raw.decode("utf-16", errors="replace")
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError as err:
+            if err.start >= len(raw) - 4:
+                # файл обрізано посеред символу - це все ще UTF-8
+                return raw[: err.start].decode("utf-8-sig", errors="replace")
+            return raw.decode("cp1251", errors="replace")
+
     def _read_dic_file(self, file_path, forced_lang=None, base_boost=0):
         if not file_path or not os.path.isfile(file_path):
             return
-        lines = []
-        for enc in ("utf-8-sig", "utf-16", "cp1251"):
-            try:
-                with open(file_path, "r", encoding=enc) as f:
-                    lines = [ln.strip() for ln in f if ln.strip()]
-                if lines:
-                    break
-            except Exception:
-                continue
+        try:
+            with open(file_path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            log.exception("cannot read dictionary")
+            return
+        lines = [
+            ln.strip() for ln in self._decode_dic_bytes(raw).splitlines()
+            if ln.strip()
+        ]
         if not lines:
             return
 
@@ -1066,9 +1553,9 @@ class SwiftPredictor:
         for idx, raw_line in enumerate(lines):
             parts = raw_line.split("\t")
             orig = parts[0].split("/")[0].strip().translate(APOS_TABLE)
-            if not valid_len(orig.lower()) or orig.isdigit():
-                continue
             low = orig.lower()
+            if not valid_len(low) or orig.isdigit():
+                continue
             if not DIC_WORD_RE.match(low):
                 continue
             lang = forced_lang or detect_word_lang(low)
@@ -1084,34 +1571,71 @@ class SwiftPredictor:
             elif orig == low:
                 self.display[lang].pop(low, None)
 
+    # ---- завантаження/відновлення БД --------------------------------------------
     def _load(self):
         self._read_dic_file(self.ua_dict_path, forced_lang="uk")
         self._read_dic_file(self.en_dict_path, forced_lang="en")
         custom_dic = os.path.join(self.storage_dir, "custom.dic")
         self._read_dic_file(custom_dic, forced_lang=None, base_boost=50)
 
+        try:
+            self._load_db()
+        except sqlite3.OperationalError:
+            # «database is locked», «unable to open» - файл не псуємо і не
+            # перейменовуємо, просто працюємо без збереження
+            log.exception("user database unavailable; running without saving")
+            self.db_path = ":memory:"
+            self._load_db()
+        except sqlite3.DatabaseError:
+            log.exception("user database is damaged; moving it aside")
+            self._quarantine_db()
+            try:
+                self._load_db()
+            except sqlite3.Error:
+                log.exception("user database unusable; running without saving")
+                self.db_path = ":memory:"
+                self._load_db()
+
+        for lang in ("uk", "en"):
+            self.sorted_words[lang] = sorted(self.freq[lang])
+
+    def _quarantine_db(self):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for suffix in ("", "-wal", "-shm"):
+            src = self.db_path + suffix
+            if os.path.exists(src):
+                try:
+                    os.replace(src, f"{self.db_path}.corrupt-{stamp}{suffix}")
+                except OSError:
+                    pass
+
+    def _load_db(self):
         conn = sqlite3.connect(self.db_path)
         try:
             init_schema(conn)
             self._migrate_old_tables(conn)
             self._prune_ngrams(conn)
             c = conn.cursor()
-            c.execute("SELECT word, freq FROM user_words")
-            for w, f in c.fetchall():
+            for w, f in c.execute("SELECT word, freq FROM user_words").fetchall():
                 w = clean_token(w or "")
                 if valid_len(w):
                     self._set_word(
-                        detect_word_lang(w), w, f, keep_max=True, insort=False
+                        detect_word_lang(w), w, f or 0, keep_max=True, insort=False
                     )
-            c.execute("SELECT ctx, next, freq FROM ngrams")
-            for ctx, nxt, f in c.fetchall():
+            for ctx, nxt, f in c.execute(
+                "SELECT ctx, next, freq FROM ngrams"
+            ).fetchall():
                 if ctx and nxt:
                     self._ng_add_mem(ctx, nxt, f, replace=True)
+            for (w,) in c.execute("SELECT word FROM blocked").fetchall():
+                self.blocked.add(w)
+            for w, cap, low in c.execute(
+                "SELECT word, cap, low FROM word_case"
+            ).fetchall():
+                self.case_votes[w] = [cap or 0, low or 0]
+                self._apply_case(w)
         finally:
             conn.close()
-
-        for lang in ("uk", "en"):
-            self.sorted_words[lang] = sorted(self.freq[lang])
 
     @staticmethod
     def _migrate_old_tables(conn):
@@ -1120,9 +1644,7 @@ class SwiftPredictor:
             return
         names = {
             r[0]
-            for r in c.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
+            for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
         if "word_pairs" in names:
             c.execute(
@@ -1138,18 +1660,61 @@ class SwiftPredictor:
 
     @staticmethod
     def _prune_ngrams(conn):
+        """Лишає MAX_NGRAMS*0.8 найчастіших записів (а не «все нижче медіани»)."""
         c = conn.cursor()
         n = c.execute("SELECT COUNT(*) FROM ngrams").fetchone()[0]
         if n > MAX_NGRAMS:
-            row = c.execute(
-                "SELECT freq FROM ngrams ORDER BY freq LIMIT 1 OFFSET ?",
-                (n // 2,),
+            drop = n - int(MAX_NGRAMS * 0.8)
+            c.execute(
+                "DELETE FROM ngrams WHERE rowid IN "
+                "(SELECT rowid FROM ngrams ORDER BY freq ASC LIMIT ?)",
+                (drop,),
+            )
+            conn.commit()
+
+    # ---- корпус (лише читання) -----------------------------------------------------
+    def _open_corpus(self):
+        self.corpus_conn = None
+        if not os.path.isfile(self.corpus_path):
+            return
+        try:
+            # лише SELECT-и; під self.lock, тому одне з'єднання на кілька потоків безпечне
+            conn = sqlite3.connect(self.corpus_path, check_same_thread=False)
+            conn.execute("SELECT 1 FROM corpus_tot LIMIT 1")
+            self.corpus_conn = conn
+        except sqlite3.Error:
+            log.exception("corpus database unusable; ignoring it")
+            self.corpus_conn = None
+
+    def _corpus_lookup(self, ctx):
+        """(сума, [(слово, частота)...]) для контексту; з кешем."""
+        conn = self.corpus_conn
+        if conn is None:
+            return None
+        hit = self._corpus_cache.get(ctx)
+        if hit is not None:
+            return hit
+        try:
+            row = conn.execute(
+                "SELECT tot FROM corpus_tot WHERE ctx = ?", (ctx,)
             ).fetchone()
             if row:
-                c.execute("DELETE FROM ngrams WHERE freq <= ?", (row[0],))
-                conn.commit()
+                rows = conn.execute(
+                    "SELECT next, freq FROM corpus WHERE ctx = ? "
+                    "ORDER BY freq DESC LIMIT 40",
+                    (ctx,),
+                ).fetchall()
+                res = (row[0], rows)
+            else:
+                res = (0, [])
+        except sqlite3.Error:
+            res = (0, [])
+        if len(self._corpus_cache) > 4000:
+            self._corpus_cache.clear()
+        self._corpus_cache[ctx] = res
+        return res
 
-    # ---- запис у БД (один фоновий потік, пакетні коміти) ------------------
+    # ---- запис у БД (один фоновий потік, пакетні коміти) ---------------------
     def _writer_loop(self):
         conn = sqlite3.connect(self.db_path)
         try:
@@ -1157,7 +1722,28 @@ class SwiftPredictor:
             conn.execute("PRAGMA synchronous=NORMAL")
         except sqlite3.Error:
             pass
+        if self.db_path == ":memory:":
+            try:
+                init_schema(conn)
+            except sqlite3.Error:
+                pass
         pending = 0
+        sql = {
+            "word": (
+                "INSERT INTO user_words (word, freq) VALUES (?, ?) "
+                "ON CONFLICT(word) DO UPDATE SET freq = excluded.freq"
+            ),
+            "ngram": (
+                "INSERT INTO ngrams (ctx, next, freq) VALUES (?, ?, ?) "
+                "ON CONFLICT(ctx, next) DO UPDATE SET freq = excluded.freq"
+            ),
+            "case": (
+                "INSERT INTO word_case (word, cap, low) VALUES (?, ?, ?) "
+                "ON CONFLICT(word) DO UPDATE SET "
+                "cap = excluded.cap, low = excluded.low"
+            ),
+            "block": "INSERT OR IGNORE INTO blocked (word) VALUES (?)",
+        }
         while True:
             try:
                 item = self.db_q.get(timeout=2)
@@ -1165,36 +1751,37 @@ class SwiftPredictor:
                 item = None
             if item is not None:
                 kind = item[0]
-                try:
-                    if kind == "word":
-                        conn.execute(
-                            "INSERT INTO user_words (word, freq) VALUES (?, ?) "
-                            "ON CONFLICT(word) DO UPDATE SET freq = excluded.freq",
-                            (item[1], item[2]),
-                        )
-                        pending += 1
-                    elif kind == "ngram":
-                        conn.execute(
-                            "INSERT INTO ngrams (ctx, next, freq) VALUES (?, ?, ?) "
-                            "ON CONFLICT(ctx, next) DO UPDATE SET freq = excluded.freq",
-                            (item[1], item[2], item[3]),
-                        )
-                        pending += 1
-                except sqlite3.Error:
-                    pass
                 if kind == "stop":
-                    conn.commit()
+                    try:
+                        conn.commit()
+                    except sqlite3.Error:
+                        log.exception("final commit failed")
                     break
+                try:
+                    conn.execute(sql[kind], item[1:])
+                    pending += 1
+                except (sqlite3.Error, KeyError):
+                    log.exception("db write failed (%s)", kind)
             if pending and (item is None or pending >= 50):
-                conn.commit()
+                try:
+                    conn.commit()
+                except sqlite3.Error:
+                    log.exception("commit failed")
                 pending = 0
         conn.close()
 
     def close(self):
         self.db_q.put(("stop",))
         self._writer.join(timeout=3)
+        with self.lock:
+            if self.corpus_conn is not None:
+                try:
+                    self.corpus_conn.close()
+                except sqlite3.Error:
+                    pass
+                self.corpus_conn = None
 
-    # ---- n-грами -----------------------------------------------------------
+    # ---- n-грами користувача --------------------------------------------------------
     def _ng_add_mem(self, ctx, nxt, value, replace=False):
         d = self.ngrams.setdefault(ctx, {})
         old = d.get(nxt, 0)
@@ -1208,13 +1795,58 @@ class SwiftPredictor:
             return True
         return tok in self.freq["uk"] or tok in self.freq["en"]
 
-    def learn(self, word, history):
+    # ---- регістр слів («Київ», «Іван») -------------------------------------------
+    def _apply_case(self, w):
+        cap, low = self.case_votes.get(w, (0, 0))
+        lang = detect_word_lang(w)
+        if cap >= 2 and cap > low:
+            self.display[lang][w] = cap_first(w)
+        elif low > cap:
+            self.display[lang].pop(w, None)
+
+    def _vote_case(self, w, raw):
+        letters = re.sub(r"[^A-Za-zА-Яа-яІіЇїЄєҐґ]", "", raw)
+        if len(letters) < 2:
+            return
+        if letters[0].isupper() and letters[1:].islower():
+            idx = 0
+        elif letters.islower():
+            idx = 1
+        else:
+            return
+        v = self.case_votes.setdefault(w, [0, 0])
+        v[idx] += 1
+        self._apply_case(w)
+        self.db_q.put(("case", w, v[0], v[1]))
+
+    # ---- недавні слова ---------------------------------------------------------------
+    def _touch_recent(self, w):
+        self._seq += 1
+        self.recent[w] = self._seq
+        if len(self.recent) > 600:
+            cutoff = self._seq - RECENT_WINDOW
+            self.recent = {k: v for k, v in self.recent.items() if v > cutoff}
+
+    def _recent_bonus(self, w):
+        v = self.recent.get(w)
+        if v is None:
+            return 0
+        age = self._seq - v
+        if age >= RECENT_WINDOW:
+            return 0
+        return int(RECENT_BONUS * (1 - age / RECENT_WINDOW))
+
+    # ---- навчання ------------------------------------------------------------------------
+    def learn(self, word, history, raw=None, sentence_start=False):
         """Вчить слово і n-грами (контекст 1..3 слів). history - попередні токени."""
         w = clean_token(word)
         if not valid_len(w):
             return False
         lang = detect_word_lang(w)
         with self.lock:
+            self._touch_recent(w)
+            if raw and not sentence_start and w not in ALL_SHORT:
+                self._vote_case(w, raw)
             cur = self.freq[lang].get(w)
             if cur is None:
                 cnt = self.pending.get(w, 0) + 1
@@ -1226,8 +1858,9 @@ class SwiftPredictor:
                 self.pending.pop(w, None)
                 new_f = LEARN_NEW_FREQ
             else:
-                new_f = cur + LEARN_BOOST
+                new_f = min(cur + LEARN_BOOST, WORD_FREQ_CAP)
             self._set_word(lang, w, new_f)
+            self._top_cache.clear()
             self.db_q.put(("word", w, new_f))
 
             hist = list(history[-3:])
@@ -1242,7 +1875,21 @@ class SwiftPredictor:
                 self.db_q.put(("ngram", ctx, w, new_val))
         return True
 
+    def block_word(self, word):
+        """«Більше не пропонувати»: слово зникає з підказок (і лишається у БД)."""
+        w = clean_token(word)
+        if not w:
+            return False
+        with self.lock:
+            self.blocked.add(w)
+            self._top_cache.clear()
+            self.db_q.put(("block", w))
+        return True
+
+    # ---- передбачення наступного слова -----------------------------------------------
     def _next_dist(self, context):
+        """Суміш: n-грами користувача (вага вища) + n-грами корпусу, з
+        згладжуванням: контекст, побачений один раз, не дає «100 %»."""
         ctx = list(context[-3:])
         dist = {}
         weights = {3: 0.5, 2: 0.3, 1: 0.2}
@@ -1251,11 +1898,17 @@ class SwiftPredictor:
                 continue
             key = " ".join(ctx[-n:])
             d = self.ngrams.get(key)
-            if not d:
-                continue
-            total = self.ngram_tot.get(key) or 1
-            for w, c in d.items():
-                dist[w] = dist.get(w, 0.0) + wt * c / total
+            if d:
+                total = self.ngram_tot.get(key, 0)
+                scale = wt * USER_MIX / (total + SMOOTH_K)
+                for w, c in d.items():
+                    dist[w] = dist.get(w, 0.0) + scale * c
+            cp = self._corpus_lookup(key)
+            if cp and cp[0]:
+                tot, rows = cp
+                scale = wt * CORPUS_MIX / (tot + CORPUS_K)
+                for w, c in rows:
+                    dist[w] = dist.get(w, 0.0) + scale * c
         return dist
 
     def _fmt(self, w, cap=False):
@@ -1276,7 +1929,12 @@ class SwiftPredictor:
                 break
             total = self.ngram_tot.get(key) or 1
             w, cnt = max(d.items(), key=lambda kv: kv[1])
-            if w == BOS or cnt < NG_STARTER or cnt / total < 0.6:
+            if (
+                w == BOS
+                or w in self.blocked
+                or cnt < NG_STARTER
+                or cnt / total < 0.6
+            ):
                 break
             extra.append(w)
             chain.append(w)
@@ -1285,25 +1943,47 @@ class SwiftPredictor:
     def predict_next(self, context, limit=3):
         if not context:
             return []
+        max_extra = 2 if limit <= 3 else (1 if limit == 4 else 0)
         with self.lock:
             dist = self._next_dist(context)
             dist.pop(BOS, None)
+            blocked = self.blocked
             ranked = heapq.nlargest(
-                limit * 2, dist.items(), key=lambda kv: kv[1]
+                limit * 2 + min(len(blocked), 50),
+                dist.items(),
+                key=lambda kv: kv[1],
             )
             out, seen = [], set()
             for w, _ in ranked:
-                if w in seen:
+                if w in seen or w in blocked:
                     continue
                 seen.add(w)
-                rest = self._extend_phrase(context, w)
+                rest = self._extend_phrase(context, w, max_extra)
                 phrase = " ".join([self._fmt(w)] + [self._fmt(r) for r in rest])
                 out.append(phrase)
                 if len(out) >= limit:
                     break
         return out
 
-    # ---- підказки по префіксу ---------------------------------------------
+    def top_words(self, lang, n, exclude=()):
+        """Найчастіші слова мови - щоб кнопки не лишались порожніми."""
+        with self.lock:
+            cache = self._top_cache.get(lang)
+            if cache is None:
+                freq = self.freq[lang]
+                cache = heapq.nlargest(80, freq, key=freq.get)
+                self._top_cache[lang] = cache
+            ex = {e.lower() for e in exclude}
+            out = []
+            for w in cache:
+                if len(w) < 2 or w in ex or w in self.blocked:
+                    continue
+                out.append(self._fmt(w))
+                if len(out) >= n:
+                    break
+        return out
+
+    # ---- підказки по префіксу ---------------------------------------------------------
     @staticmethod
     def _osa(a, b, max_d=2):
         la, lb = len(a), len(b)
@@ -1355,13 +2035,22 @@ class SwiftPredictor:
             dist = self._next_dist(context_words) if context_words else {}
             freq = self.freq[lang]
             words = self.sorted_words[lang]
+            blocked = self.blocked
+            recent = self.recent
+            recent_bonus = self._recent_bonus
+
+            def score(w):
+                s = freq[w] + 20000 * dist.get(w, 0.0)
+                if w in recent:
+                    s += recent_bonus(w)
+                return s
+
             lo = bisect.bisect_left(words, p)
             hi = bisect.bisect_left(words, p + "\uffff", lo)
-            top = heapq.nlargest(
-                limit,
-                words[lo:hi],
-                key=lambda w: freq[w] + 20000 * dist.get(w, 0.0),
-            )
+            cand = words[lo:hi]
+            if blocked:
+                cand = [w for w in cand if w not in blocked]
+            top = heapq.nlargest(limit, cand, key=score)
             results = [self._fmt(w, is_cap) for w in top]
             seen = set(top)
 
@@ -1370,7 +2059,7 @@ class SwiftPredictor:
                 lp = len(p)
                 fuzzy = []
                 for w in self._bucket(lang, p[0]):
-                    if w in seen:
+                    if w in seen or w in blocked:
                         continue
                     lw = len(w)
                     d = None
@@ -1382,9 +2071,7 @@ class SwiftPredictor:
                         if self._osa(p, w[:lp], 1) == 1:
                             d = 1.5
                     if d is not None:
-                        fuzzy.append(
-                            (d, -(freq[w] + 20000 * dist.get(w, 0.0)), w)
-                        )
+                        fuzzy.append((d, -score(w), w))
                 fuzzy.sort()
                 for _, _, w in fuzzy:
                     if len(results) >= limit:
@@ -1404,7 +2091,7 @@ _PID_CACHE = {}
 def _get_kernel32():
     global _kernel32
     if _kernel32 is None:
-        k = ctypes.windll.kernel32
+        k = ctypes.WinDLL("kernel32")
         k.OpenProcess.restype = wintypes.HANDLE
         k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -1447,7 +2134,7 @@ def find_hvk_window():
             return
         try:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
-            if not _pid_is_hvk(pid):
+            if pid == os.getpid() or not _pid_is_hvk(pid):
                 return
             rect = win32gui.GetWindowRect(hwnd)
             if (rect[2] - rect[0]) > 200 and (rect[3] - rect[1]) > 80:
@@ -1482,7 +2169,7 @@ class HVKOverlayBar:
         self.context_words = []
         self.current_prefix = ""
         self.current_lang = get_active_language()
-        self.last_fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
+        self.last_fg_hwnd = _u32().GetForegroundWindow()
         self.hvk_hwnd = None
         self.hvk_rect = None
         self.hvk_pid = None
@@ -1495,11 +2182,15 @@ class HVKOverlayBar:
         self.mouse_listener = None
         self._fg_hook = None
         self._fg_cb = None
+        self._loc_hook = None
+        self._loc_cb = None
+        self._loc_pid = None
         self.is_injecting = False
         self.suspended = False
         self.after_space = False
         self.auto_space = False
-        self.mods_down = set()
+        self.last_raw_word = ""
+        self.reopened = ""
         self.ui_q = queue.SimpleQueue()
         self.http = requests.Session()
         self._ai_cache = {}
@@ -1518,7 +2209,6 @@ class HVKOverlayBar:
             )
             if hasattr(K, n)
         }
-        self._altgr = getattr(K, "alt_gr", None)
         self._nav_keys = {
             getattr(K, n)
             for n in (
@@ -1534,7 +2224,7 @@ class HVKOverlayBar:
         self.root.configure(bg=BG_COLOR)
 
         self.root.update_idletasks()
-        self.bar_hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+        self.bar_hwnd = _u32().GetParent(self.root.winfo_id())
         ex_style = win32gui.GetWindowLong(self.bar_hwnd, win32con.GWL_EXSTYLE)
         win32gui.SetWindowLong(
             self.bar_hwnd,
@@ -1616,9 +2306,33 @@ class HVKOverlayBar:
         self._build_suggestion_buttons()
 
         self.is_visible = False
+        self.root.withdraw()  # з'явиться, коли знайдемо вікно HVK
+        self._job = None
+        self._job_lock = threading.Lock()
+        self._job_evt = threading.Event()
+        threading.Thread(target=self._job_loop, daemon=True).start()
         self._install_foreground_hook()
         self._pump_ui()
         self._track_hvk_position()
+
+    # ---- робітник передбачень: важке не виконується у хуку клавіатури -------
+    def _submit(self, fn):
+        """Лишається лише остання задача: застарілі результати нікому не потрібні."""
+        with self._job_lock:
+            self._job = fn
+        self._job_evt.set()
+
+    def _job_loop(self):
+        while True:
+            self._job_evt.wait()
+            self._job_evt.clear()
+            with self._job_lock:
+                fn, self._job = self._job, None
+            if fn:
+                try:
+                    fn()
+                except Exception:
+                    log.exception("prediction job failed")
 
     # ---- UI-черга (усі зміни Tk тільки з головного потоку) -------------------
     def _ui(self, fn):
@@ -1665,12 +2379,14 @@ class HVKOverlayBar:
                 command=lambda idx=i: self.on_suggestion_click(idx),
             )
             btn.pack(side="left", fill="both", expand=True, padx=2, pady=3)
+            btn.bind(
+                "<Button-3>", lambda _e, idx=i: self.on_suggestion_rightclick(idx)
+            )
             self.buttons.append(btn)
 
     # ---- хуки вікон ---------------------------------------------------------------
     def _install_foreground_hook(self):
-        user32 = ctypes.windll.user32
-        user32.SetWinEventHook.restype = wintypes.HANDLE
+        user32 = _u32()
         self._fg_cb = WinEventProcType(self._on_foreground_event)
         self._fg_hook = user32.SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -1682,21 +2398,52 @@ class HVKOverlayBar:
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
 
+    def _ensure_location_hook(self, pid):
+        """Підписка на рух вікна лише для процесу HVK (а не всієї системи)."""
+        if pid == self._loc_pid:
+            return
+        user32 = _u32()
+        if self._loc_hook:
+            try:
+                user32.UnhookWinEvent(self._loc_hook)
+            except Exception:
+                pass
+            self._loc_hook = None
+        self._loc_pid = pid
+        if not pid:
+            return
+        self._loc_cb = WinEventProcType(self._on_location_event)
+        self._loc_hook = user32.SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            0,
+            self._loc_cb,
+            pid,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+        if not self._loc_hook:
+            self._loc_pid = None  # спробуємо ще раз на наступному тику
+
+    @guarded
     def _on_foreground_event(
         self, hHook, event, hwnd, idObject, idChild, tid, ms
     ):
-        try:
-            if (
-                hwnd
-                and hwnd != self.bar_hwnd
-                and hwnd != self.hvk_hwnd
-                and hwnd != self.last_fg_hwnd
-            ):
-                self.last_fg_hwnd = hwnd
-                self.mods_down.clear()
-                self._reset_context_buffer(clear_history=True)
-        except Exception:
-            pass
+        if (
+            hwnd
+            and hwnd != self.bar_hwnd
+            and hwnd != self.hvk_hwnd
+            and hwnd != self.last_fg_hwnd
+        ):
+            self.last_fg_hwnd = hwnd
+            self._reset_context_buffer(clear_history=True)
+
+    @guarded
+    def _on_location_event(
+        self, hHook, event, hwnd, idObject, idChild, tid, ms
+    ):
+        if hwnd and hwnd == self.hvk_hwnd and idObject == 0:
+            self.root.after_idle(self._sync_position_fast)
 
     # ---- стан --------------------------------------------------------------------------
     def _reset_context_buffer(self, clear_history=False):
@@ -1707,15 +2454,17 @@ class HVKOverlayBar:
             self.ai_request_id += 1
             self.after_space = False
             self.auto_space = False
+            self.reopened = ""
         self._ui(lambda: self.update_buttons([]))
 
     def exit_app(self):
-        user32 = ctypes.windll.user32
-        if self._fg_hook:
-            try:
-                user32.UnhookWinEvent(self._fg_hook)
-            except Exception:
-                pass
+        user32 = _u32()
+        for h in (self._fg_hook, self._loc_hook):
+            if h:
+                try:
+                    user32.UnhookWinEvent(h)
+                except Exception:
+                    pass
         for listener in (self.kb_listener, self.mouse_listener):
             if listener:
                 try:
@@ -1760,37 +2509,43 @@ class HVKOverlayBar:
                 text="🧠" if self.learning else "⏸",
                 fg=ACCENT_COLOR if self.learning else "#FF8A80",
             )
-            self.predictor = SwiftPredictor(
-                self.settings.get("ua_dict_path", ""),
-                self.settings.get("en_dict_path", ""),
-            )
+            try:
+                self.predictor = SwiftPredictor(
+                    self.settings.get("ua_dict_path", ""),
+                    self.settings.get("en_dict_path", ""),
+                )
+            except Exception:
+                log.exception("cannot rebuild predictor after settings")
+                self.predictor = SwiftPredictor("", "")
             self._ai_cache.clear()
             self.suspended = False
 
     # ---- позиціонування ---------------------------------------------------------
     def _apply_rect_geometry(self, rect):
-        left, top, right, _ = rect
+        left, top, right, bottom = rect
         width = right - left
-        bar_y = max(0, top - self.bar_height)
+        bar_y = top - self.bar_height
+        if bar_y < 0:
+            bar_y = bottom  # місця зверху немає - ставимо під клавіатурою
         geom = f"{width}x{self.bar_height}+{left}+{bar_y}"
         if geom != self.last_geometry:
             self.root.geometry(geom)
             self.last_geometry = geom
-            try:
-                win32gui.SetWindowPos(
-                    self.bar_hwnd,
-                    win32con.HWND_TOPMOST,
-                    left,
-                    bar_y,
-                    width,
-                    self.bar_height,
-                    win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
-                )
-            except Exception:
-                pass
         if not self.is_visible:
             self.root.deiconify()
             self.is_visible = True
+
+    def _sync_position_fast(self):
+        if self.suspended:
+            return
+        if self.hvk_hwnd and win32gui.IsWindowVisible(self.hvk_hwnd):
+            try:
+                rect = win32gui.GetWindowRect(self.hvk_hwnd)
+                if (rect[2] - rect[0]) > 200 and (rect[3] - rect[1]) > 80:
+                    self.hvk_rect = rect
+                    self._apply_rect_geometry(rect)
+            except Exception:
+                pass
 
     def _locate_hvk(self):
         hwnd = self.hvk_hwnd
@@ -1818,13 +2573,14 @@ class HVKOverlayBar:
                 )
             hwnd, rect, pid = self._locate_hvk()
             self.hvk_hwnd, self.hvk_rect, self.hvk_pid = hwnd, rect, pid
+            self._ensure_location_hook(pid)
             if rect:
                 self._apply_rect_geometry(rect)
             elif self.is_visible:
                 self.root.withdraw()
                 self.is_visible = False
                 self.last_geometry = None
-        self.root.after(25, self._track_hvk_position)
+        self.root.after(120, self._track_hvk_position)
 
     # ---- кнопки підказок ---------------------------------------------------------
     def _arrange_swift_slots(self, ranked_words):
@@ -1857,6 +2613,7 @@ class HVKOverlayBar:
             self.buttons[i].config(text=word, fg=fg)
 
     # ---- AI-підказки (Gemini) --------------------------------------------------
+    @guarded
     def fetch_ai_fallback_words(self, recent_words, req_id, existing_local, caps):
         api_key = self.settings.get("gemini_api_key", "").strip()
         model = (
@@ -1890,7 +2647,12 @@ class HVKOverlayBar:
                 f"Виведи ТІЛЬКИ {needed} слів через кому без пояснень."
             )
             gen_cfg = {"temperature": 0.3, "maxOutputTokens": 100}
-            if "2.5" in model:
+            if "2.5-pro" in model:
+                # Pro не вміє вимикати «роздуми» (мінімум 128 токенів),
+                # а вони входять у maxOutputTokens
+                gen_cfg["maxOutputTokens"] = 600
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 128}
+            elif "2.5" in model:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],
@@ -1924,6 +2686,8 @@ class HVKOverlayBar:
                     self._ai_cache.clear()
                 self._ai_cache[cache_key] = ai_words
 
+        blocked = self.predictor.blocked
+        ai_words = [w for w in ai_words if w not in blocked]
         if not ai_words:
             return
 
@@ -1946,17 +2710,24 @@ class HVKOverlayBar:
             self._ui(lambda: self.update_buttons(merged, ai_words=added))
 
     def _trigger_next_word_prediction(self, snapshot, req_id):
+        if req_id != self.ai_request_id:
+            return
         caps = bool(snapshot) and snapshot[-1] == BOS
-        local = self.predictor.predict_next(snapshot, limit=self.num_suggestions)
+        n = self.num_suggestions
+        has_key = bool(self.settings.get("gemini_api_key", "").strip())
+        local = self.predictor.predict_next(snapshot, limit=n)
+        if len(local) < n and not has_key:
+            # без Gemini порожні кнопки заповнюємо найчастішими словами
+            last = next((t for t in reversed(snapshot) if t != BOS), "")
+            lang = detect_word_lang(last) if last else self.current_lang
+            local = local + self.predictor.top_words(
+                lang, n - len(local), exclude=[w.split()[0] for w in local]
+            )
         if caps:
             local = [cap_first(w) for w in local]
         self._ui(lambda: self.update_buttons(local))
 
-        if (
-            len(local) < self.num_suggestions
-            and self.learning
-            and self.settings.get("gemini_api_key", "").strip()
-        ):
+        if len(local) < n and has_key:
             threading.Thread(
                 target=self.fetch_ai_fallback_words,
                 args=(snapshot, req_id, local, caps),
@@ -1964,9 +2735,12 @@ class HVKOverlayBar:
             ).start()
 
     # ---- контекст / навчання --------------------------------------------------
-    def _append_context_locked(self, tok):
-        if self.learning:
-            self.predictor.learn(tok, self.context_words[-3:])
+    def _append_context_locked(self, tok, raw=None, learn=True):
+        if self.learning and learn:
+            start = not self.context_words or self.context_words[-1] == BOS
+            self.predictor.learn(
+                tok, self.context_words[-3:], raw=raw, sentence_start=start
+            )
         self.context_words.append(tok)
         if len(self.context_words) > CONTEXT_LIMIT:
             del self.context_words[0]
@@ -1977,7 +2751,10 @@ class HVKOverlayBar:
         with self.state_lock:
             self.current_prefix = ""
             if tok:
-                self._append_context_locked(tok)
+                self._append_context_locked(
+                    tok, raw=word, learn=(tok != self.reopened)
+                )
+            self.reopened = ""
             if boundary == "sentence" and (
                 not self.context_words or self.context_words[-1] != BOS
             ):
@@ -1988,7 +2765,9 @@ class HVKOverlayBar:
             snapshot = list(self.context_words)
 
         if boundary in ("space", "sentence") and snapshot:
-            self._trigger_next_word_prediction(snapshot, req_id)
+            self._submit(
+                lambda s=snapshot, r=req_id: self._trigger_next_word_prediction(s, r)
+            )
         else:
             self._ui(lambda: self.update_buttons([]))
 
@@ -2004,6 +2783,8 @@ class HVKOverlayBar:
             self.current_prefix = ""
             for tok in tokens:
                 self._append_context_locked(tok)
+            if tokens:
+                self.last_raw_word = tokens[-1]
             self.ai_request_id += 1
             req_id = self.ai_request_id
             snapshot = list(self.context_words)
@@ -2019,7 +2800,22 @@ class HVKOverlayBar:
         finally:
             self.root.after(80, lambda: setattr(self, "is_injecting", False))
 
-        self._trigger_next_word_prediction(snapshot, req_id)
+        self._submit(
+                lambda s=snapshot, r=req_id: self._trigger_next_word_prediction(s, r)
+            )
+
+    def on_suggestion_rightclick(self, idx):
+        chosen = self.current_suggestions[idx]
+        word = clean_token(chosen.split()[0]) if chosen else ""
+        if not word:
+            return
+        if messagebox.askyesno(
+            "Більше не пропонувати",
+            f"Більше не пропонувати слово «{word}»?",
+            parent=self.root,
+        ):
+            self.predictor.block_word(word)
+            self._reset_context_buffer(clear_history=False)
 
     # ---- вхідні події ------------------------------------------------------------
     def _is_point_in_hvk_or_bar(self, x, y):
@@ -2037,6 +2833,7 @@ class HVKOverlayBar:
                 pass
         return False
 
+    @guarded
     def on_mouse_click(self, x, y, button, pressed):
         if not pressed or self.suspended:
             return
@@ -2051,13 +2848,13 @@ class HVKOverlayBar:
         vk = getattr(key, "vk", None)
         if not vk:
             return ""
-        user32 = ctypes.windll.user32
+        user32 = _u32()
         hwnd = user32.GetForegroundWindow()
         thread_id = user32.GetWindowThreadProcessId(hwnd, None)
         hkl = user32.GetKeyboardLayout(thread_id)
         scan_code = user32.MapVirtualKeyExW(vk, 0, hkl)
         key_state = (ctypes.c_ubyte * 256)()
-        if user32.GetKeyState(0x10) & 0x8000:
+        if user32.GetAsyncKeyState(0x10) & 0x8000:
             key_state[0x10] = 0x80
         if user32.GetKeyState(0x14) & 0x0001:
             key_state[0x14] = 0x01
@@ -2069,6 +2866,8 @@ class HVKOverlayBar:
         return ""
 
     def _show_prefix_matches(self, prefix, ctx):
+        if self.current_prefix != prefix:
+            return  # користувач уже набрав далі
         cap_start = bool(ctx) and ctx[-1] == BOS
         matches = self.predictor.get_prefix_matches(
             prefix,
@@ -2087,25 +2886,19 @@ class HVKOverlayBar:
                 paste_text_instantly(punct + " ", backspace_count=2)
             finally:
                 threading.Timer(
-                    0.1, lambda: setattr(self, "is_injecting", False)
+                    0.06, lambda: setattr(self, "is_injecting", False)
                 ).start()
 
         threading.Timer(0.03, fix).start()
 
-    def on_key_release(self, key):
-        self.mods_down.discard(key)
-
+    @guarded
     def on_key_press(self, key):
         if self.suspended or self.is_injecting:
             return
-        if key in self._mod_keys:
-            self.mods_down.add(key)
-            return
-        if key in self._shift_keys:
+        if key in self._mod_keys or key in self._shift_keys:
             return
 
-        shortcut = bool(self.mods_down) and self._altgr not in self.mods_down
-        if shortcut:
+        if shortcut_active():
             self._reset_context_buffer(clear_history=False)
             return
 
@@ -2128,12 +2921,17 @@ class HVKOverlayBar:
                     and self.context_words[-1] != BOS
                 ):
                     # як у SwiftKey: Backspace після пробілу знову відкриває слово
-                    self.current_prefix = self.context_words.pop()
+                    popped = self.context_words.pop()
+                    self.reopened = popped
+                    raw = self.last_raw_word
+                    self.current_prefix = (
+                        raw if clean_token(raw) == popped else popped
+                    )
                 prefix = self.current_prefix
                 ctx = list(self.context_words)
                 self.ai_request_id += 1
             if prefix:
-                self._show_prefix_matches(prefix, ctx)
+                self._submit(lambda p=prefix, c=ctx: self._show_prefix_matches(p, c))
             else:
                 self._ui(lambda: self.update_buttons([]))
             return
@@ -2141,6 +2939,8 @@ class HVKOverlayBar:
         if key in (keyboard.Key.space, keyboard.Key.enter):
             with self.state_lock:
                 word = self.current_prefix
+                if word:
+                    self.last_raw_word = word
             is_enter = key == keyboard.Key.enter
             self._commit_word(word, "sentence" if is_enter else "space")
             self.after_space = (not is_enter) and bool(word)
@@ -2168,7 +2968,7 @@ class HVKOverlayBar:
                 ctx = list(self.context_words)
                 self.ai_request_id += 1
             if prefix:
-                self._show_prefix_matches(prefix, ctx)
+                self._submit(lambda p=prefix, c=ctx: self._show_prefix_matches(p, c))
             return
 
         # цифри, дужки та інші символи завершують слово
@@ -2178,7 +2978,7 @@ class HVKOverlayBar:
 
     def run(self):
         self.kb_listener = keyboard.Listener(
-            on_press=self.on_key_press, on_release=self.on_key_release
+            on_press=self.on_key_press
         )
         self.kb_listener.daemon = True
         self.kb_listener.start()
@@ -2190,21 +2990,113 @@ class HVKOverlayBar:
         self.root.mainloop()
 
 
+def run_check(out=print):
+    """Самоперевірка джерел даних: python hvk_ai_bar.py --check
+    Нічого не змінює в налаштуваннях; збірку робить у тимчасову теку.
+    Повертає 0, якщо обов'язкові джерела (словники) працюють."""
+    import tempfile
+
+    failures = []
+
+    def fetch(name, urls, required=True):
+        for url in urls:
+            t0 = time.time()
+            try:
+                resp = requests.get(url, timeout=30)
+            except requests.RequestException as err:
+                out(f"[FAIL] {name}: {type(err).__name__}: {url}")
+                continue
+            if resp.status_code == 200 and resp.content:
+                resp.encoding = "utf-8"
+                out(
+                    f"[ OK ] {name}: {len(resp.content) // 1024} КБ за "
+                    f"{time.time() - t0:.1f} с  <- {url}"
+                )
+                return resp.text
+            out(f"[FAIL] {name}: HTTP {resp.status_code}: {url}")
+        (failures if required else []).append(name)
+        return None
+
+    text = fetch("UA частоти", FREQ_URLS["uk"])
+    if text:
+        rows = _parse_freq_lines(text, UK_WORD_RE, 3)
+        out(f"       придатних слів: {len(rows)}; перші: "
+            f"{', '.join(w for w, _ in rows[:8])}")
+    text = fetch("EN частоти", FREQ_URLS["en"])
+    if text:
+        rows = _parse_freq_lines(text, EN_WORD_RE, 20, extra_bad=EN_JUNK)
+        out(f"       придатних слів: {len(rows)}; перші: "
+            f"{', '.join(w for w, _ in rows[:8])}")
+    text = fetch("ВЕСУМ (леми)", [VESUM_URL], required=False)
+    if text:
+        lemmas = _parse_lemmas(text)
+        out(f"       лем: {len(lemmas)}")
+        if not lemmas:
+            out("       [!] формат base.lst не розпізнано - перевірте _parse_lemmas")
+    text = fetch("EN Google 10k", GOOGLE_EN_URLS, required=False)
+    if text:
+        out(f"       рядків: {len(text.splitlines())}")
+    for lang, code in CORPUS_CODES.items():
+        try:
+            sents = list(iter_tatoeba_sentences(code, max_lines=2000))
+            usable = sum(1 for t in sents if _usable_sentence(sentence_tokens(t)))
+            tag = " OK " if sents else "FAIL"
+            out(f"[{tag}] Tatoeba {lang}: прочитано {len(sents)}, придатних {usable}")
+        except Exception as err:
+            out(f"[FAIL] Tatoeba {lang}: {type(err).__name__}: {err}")
+
+    out("--- пробна збірка у тимчасову теку ---")
+    tmp = tempfile.mkdtemp(prefix="hvk_check_")
+    try:
+        res = download_and_build_best_dict(tmp, progress_cb=lambda m: out("  " + m))
+    except Exception as err:
+        out(f"[FAIL] збірка: {err}")
+        return 1
+    out(f"       результат: {res}")
+    pred = SwiftPredictor(res["uk_path"], res["en_path"])
+    for ctx in ([BOS, "how", "are"], [BOS, "привіт", "як"]):
+        out(f"       після {ctx[1:]}: {pred.predict_next(ctx, 3)}")
+    out(f"       префікс 'he': {pred.get_prefix_matches('he', limit=3, lang='en')}")
+    out(f"       префікс 'при': {pred.get_prefix_matches('при', limit=3, lang='uk')}")
+    pred.close()
+    out("ПІДСУМОК: " + ("усе гаразд" if not failures else "проблеми: " + ", ".join(failures)))
+    return 1 if failures else 0
+
+
+_MUTEX_HANDLE = None
+
+
+def already_running():
+    """Другий екземпляр подвоїв би хуки й писав би в ту саму БД."""
+    global _MUTEX_HANDLE
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.argtypes = [
+            ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR
+        ]
+        k.CreateMutexW.restype = wintypes.HANDLE
+        _MUTEX_HANDLE = k.CreateMutexW(None, False, "HVK_AI_Bar_single_instance")
+        return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return False
+
+
 if __name__ == "__main__":
+    if "--check" in sys.argv:
+        sys.exit(run_check())
+    if already_running():
+        sys.exit(0)
+    setup_logging()
+    log.info("start")
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         pass
-    try:
-        settings = load_config()
-        settings = show_setup_dialog(settings, force_open=False)
-        predictor = SwiftPredictor(
-            settings.get("ua_dict_path", ""),
-            settings.get("en_dict_path", ""),
-        )
-        app = HVKOverlayBar(settings, predictor)
-        app.run()
-    except Exception:
-        import traceback
-        with open(os.path.join(BASE_DIR, "crash.log"), "w", encoding="utf-8") as f:
-            f.write(traceback.format_exc())
+    settings = load_config()
+    settings = show_setup_dialog(settings, force_open=False)
+    predictor = SwiftPredictor(
+        settings.get("ua_dict_path", ""),
+        settings.get("en_dict_path", ""),
+    )
+    app = HVKOverlayBar(settings, predictor)
+    app.run()
