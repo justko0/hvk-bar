@@ -1495,9 +1495,6 @@ class HVKOverlayBar:
         self.mouse_listener = None
         self._fg_hook = None
         self._fg_cb = None
-        self._loc_hook = None
-        self._loc_cb = None
-        self._loc_pid = None
         self.is_injecting = False
         self.suspended = False
         self.after_space = False
@@ -1685,49 +1682,21 @@ class HVKOverlayBar:
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
 
-    def _ensure_location_hook(self, pid):
-        """Підписка на рух вікна лише для процесу HVK (а не всієї системи)."""
-        if pid == self._loc_pid:
-            return
-        user32 = ctypes.windll.user32
-        if self._loc_hook:
-            try:
-                user32.UnhookWinEvent(self._loc_hook)
-            except Exception:
-                pass
-            self._loc_hook = None
-        self._loc_pid = pid
-        if not pid:
-            return
-        self._loc_cb = WinEventProcType(self._on_location_event)
-        self._loc_hook = user32.SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
-            0,
-            self._loc_cb,
-            pid,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        )
-
     def _on_foreground_event(
         self, hHook, event, hwnd, idObject, idChild, tid, ms
     ):
-        if (
-            hwnd
-            and hwnd != self.bar_hwnd
-            and hwnd != self.hvk_hwnd
-            and hwnd != self.last_fg_hwnd
-        ):
-            self.last_fg_hwnd = hwnd
-            self.mods_down.clear()
-            self._reset_context_buffer(clear_history=True)
-
-    def _on_location_event(
-        self, hHook, event, hwnd, idObject, idChild, tid, ms
-    ):
-        if hwnd and hwnd == self.hvk_hwnd and idObject == 0:
-            self.root.after_idle(self._sync_position_fast)
+        try:
+            if (
+                hwnd
+                and hwnd != self.bar_hwnd
+                and hwnd != self.hvk_hwnd
+                and hwnd != self.last_fg_hwnd
+            ):
+                self.last_fg_hwnd = hwnd
+                self.mods_down.clear()
+                self._reset_context_buffer(clear_history=True)
+        except Exception:
+            pass
 
     # ---- стан --------------------------------------------------------------------------
     def _reset_context_buffer(self, clear_history=False):
@@ -1742,12 +1711,11 @@ class HVKOverlayBar:
 
     def exit_app(self):
         user32 = ctypes.windll.user32
-        for h in (self._fg_hook, self._loc_hook):
-            if h:
-                try:
-                    user32.UnhookWinEvent(h)
-                except Exception:
-                    pass
+        if self._fg_hook:
+            try:
+                user32.UnhookWinEvent(self._fg_hook)
+            except Exception:
+                pass
         for listener in (self.kb_listener, self.mouse_listener):
             if listener:
                 try:
@@ -1808,21 +1776,21 @@ class HVKOverlayBar:
         if geom != self.last_geometry:
             self.root.geometry(geom)
             self.last_geometry = geom
+            try:
+                win32gui.SetWindowPos(
+                    self.bar_hwnd,
+                    win32con.HWND_TOPMOST,
+                    left,
+                    bar_y,
+                    width,
+                    self.bar_height,
+                    win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
+                )
+            except Exception:
+                pass
         if not self.is_visible:
             self.root.deiconify()
             self.is_visible = True
-
-    def _sync_position_fast(self):
-        if self.suspended:
-            return
-        if self.hvk_hwnd and win32gui.IsWindowVisible(self.hvk_hwnd):
-            try:
-                rect = win32gui.GetWindowRect(self.hvk_hwnd)
-                if (rect[2] - rect[0]) > 200 and (rect[3] - rect[1]) > 80:
-                    self.hvk_rect = rect
-                    self._apply_rect_geometry(rect)
-            except Exception:
-                pass
 
     def _locate_hvk(self):
         hwnd = self.hvk_hwnd
@@ -1850,14 +1818,13 @@ class HVKOverlayBar:
                 )
             hwnd, rect, pid = self._locate_hvk()
             self.hvk_hwnd, self.hvk_rect, self.hvk_pid = hwnd, rect, pid
-            self._ensure_location_hook(pid)
             if rect:
                 self._apply_rect_geometry(rect)
             elif self.is_visible:
                 self.root.withdraw()
                 self.is_visible = False
                 self.last_geometry = None
-        self.root.after(120, self._track_hvk_position)
+        self.root.after(25, self._track_hvk_position)
 
     # ---- кнопки підказок ---------------------------------------------------------
     def _arrange_swift_slots(self, ranked_words):
@@ -2228,11 +2195,16 @@ if __name__ == "__main__":
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         pass
-    settings = load_config()
-    settings = show_setup_dialog(settings, force_open=False)
-    predictor = SwiftPredictor(
-        settings.get("ua_dict_path", ""),
-        settings.get("en_dict_path", ""),
-    )
-    app = HVKOverlayBar(settings, predictor)
-    app.run()
+    try:
+        settings = load_config()
+        settings = show_setup_dialog(settings, force_open=False)
+        predictor = SwiftPredictor(
+            settings.get("ua_dict_path", ""),
+            settings.get("en_dict_path", ""),
+        )
+        app = HVKOverlayBar(settings, predictor)
+        app.run()
+    except Exception:
+        import traceback
+        with open(os.path.join(BASE_DIR, "crash.log"), "w", encoding="utf-8") as f:
+            f.write(traceback.format_exc())
