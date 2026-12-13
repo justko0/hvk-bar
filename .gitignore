@@ -1,0 +1,10 @@
+config.ini
+*.db
+*.db-wal
+*.db-shm
+*.dic
+crash.log
+__pycache__/
+build/
+dist/
+*.spec
