@@ -38,17 +38,51 @@ ACCENT_COLOR = "#4FC3F7"
 AI_COLOR = "#C792EA"
 HVK_PROCESS_NAMES = ("hvk.exe", "hotvirtualkeyboard.exe", "hvk32.exe")
 
-FREQ_URL = (
+# --- джерела словників (кожне має запасні дзеркала) --------------------------
+_FW_RAW = (
     "https://raw.githubusercontent.com/hermitdave/"
-    "FrequencyWords/master/content/2018/uk/uk_full.txt"
+    "FrequencyWords/master/content/2018/{lang}/{name}"
 )
+_FW_HF = (
+    "https://huggingface.co/datasets/StephanAkkerman/"
+    "frequency-words-2018/resolve/main/{lang}/{name}"
+)
+FREQ_URLS = {
+    "uk": [
+        _FW_RAW.format(lang="uk", name="uk_full.txt"),
+        _FW_HF.format(lang="uk", name="uk_full.txt"),
+    ],
+    "en": [
+        _FW_RAW.format(lang="en", name="en_50k.txt"),
+        _FW_HF.format(lang="en", name="en_50k.txt"),
+    ],
+}
+# Google Books (письмова мова): чистий список 10k для перевірки/підсилення EN
+GOOGLE_EN_URLS = [
+    "https://raw.githubusercontent.com/first20hours/google-10000-english/"
+    "master/google-10000-english-usa-no-swears.txt",
+]
 VESUM_URL = (
     "https://raw.githubusercontent.com/brown-uk/"
     "dict_uk/master/data/dict/base.lst"
 )
 
-UK_WORD_RE = re.compile(r"^[а-яіїєґ][а-яіїєґ'-]{1,34}$")
+SHORT_WORDS = {
+    "uk": {"я", "в", "у", "з", "і", "й", "а", "о"},
+    "en": {"a", "i"},
+}
+ALL_SHORT = SHORT_WORDS["uk"] | SHORT_WORDS["en"]
+UK_WORD_RE = re.compile(r"^[а-яіїєґ][а-яіїєґ'-]{0,34}$")
+EN_WORD_RE = re.compile(r"^[a-z][a-z'-]{0,34}$")
 BAD_CHARS_RE = re.compile(r"[ыэъёЫЭЪЁ0-9]")
+# уламки токенізації субтитрів («didn't» → «didn» + «t»)
+EN_JUNK = {
+    "ll", "ve", "re", "didn", "don", "isn", "doesn", "wasn", "couldn",
+    "wouldn", "shouldn", "aren", "haven", "hasn", "weren", "hadn", "ain",
+    "em", "mm", "hmm", "uh", "um", "ah", "oh", "ha", "huh", "ya", "yeah",
+}
+UK_MAX_WORDS = 60000
+EN_MAX_WORDS = 50000
 DIC_WORD_RE = re.compile(r"^[a-zа-яіїєґ][a-zа-яіїєґ'-]*$")
 WORD_CHAR_RE = re.compile(r"[а-яіїєґА-ЯІЇЄҐa-zA-Z'’ʼ-]")
 APOS_TABLE = str.maketrans({"’": "'", "ʼ": "'", "`": "'"})
@@ -114,6 +148,34 @@ STARTER_PHRASES = [
     "трохи запізнюся вибач",
     "на добраніч солодких снів",
     "до завтра гарного вечора",
+]
+
+STARTER_PHRASES_EN = [
+    "hi how are you",
+    "hello how are you doing",
+    "i am fine thank you",
+    "thank you very much",
+    "thanks for your help",
+    "see you later",
+    "good morning have a nice day",
+    "good night sweet dreams",
+    "what are you doing",
+    "i will call you later",
+    "sorry i can't talk right now",
+    "let me know when you are free",
+    "i am on my way",
+    "i will be there in ten minutes",
+    "please send me the link",
+    "can you help me please",
+    "no problem i will do it",
+    "sounds good to me",
+    "i don't know",
+    "i think so",
+    "what do you think",
+    "how was your day",
+    "talk to you soon",
+    "have a great weekend",
+    "i am at home",
 ]
 
 INPUT_KEYBOARD = 1
@@ -367,97 +429,244 @@ def clear_learned_memory(ua_dict_path, en_dict_path):
         conn.close()
 
 
-def download_and_build_best_dict(target_dir, progress_cb=None):
-    os.makedirs(target_dir, exist_ok=True)
-    db_path = os.path.join(target_dir, "hvk_context_memory.db")
-    custom_dic_path = os.path.join(target_dir, "best_uk_custom.dic")
+def valid_len(word):
+    return (2 <= len(word) <= 35) or word in ALL_SHORT
 
-    vesum_valid = set()
-    if progress_cb:
-        progress_cb("Завантаження словника ВЕСУМ...")
-    try:
-        resp_v = requests.get(VESUM_URL, timeout=25)
-        if resp_v.status_code == 200:
-            for line in resp_v.text.splitlines():
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                token = line.split()[0].lower()
-                if not BAD_CHARS_RE.search(token) and UK_WORD_RE.match(token):
-                    vesum_valid.add(token)
-    except Exception:
-        pass
 
-    word_scores = {}
-    if progress_cb:
-        progress_cb("Завантаження частотного словника...")
-    resp_f = requests.get(FREQ_URL, timeout=25)
-    resp_f.raise_for_status()
-    for line in resp_f.text.splitlines():
-        parts = line.strip().split()
+def _http_get_text(urls, timeout=30, retries=2):
+    """Пробує джерела по черзі; повертає текст (UTF-8) або None."""
+    for url in urls:
+        for attempt in range(retries):
+            try:
+                resp = requests.get(url, timeout=timeout)
+                if resp.status_code == 200 and resp.content:
+                    resp.encoding = "utf-8"
+                    return resp.text
+            except requests.RequestException:
+                pass
+            if attempt + 1 < retries:
+                time.sleep(0.6)
+    return None
+
+
+def _parse_freq_lines(text, word_re, min_count, extra_bad=()):
+    """Рядки «слово кількість» -> [(слово, кількість)]; файл уже відсортований."""
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
         if len(parts) < 2:
             continue
-        word = parts[0].lower().replace("’", "'")
-        if BAD_CHARS_RE.search(word) or not UK_WORD_RE.match(word):
+        w = parts[0].translate(APOS_TABLE).lower()
+        if (
+            not word_re.match(w)
+            or BAD_CHARS_RE.search(w)
+            or w.endswith(("'", "-"))
+            or w in extra_bad
+            or not valid_len(w)
+        ):
             continue
         try:
-            raw_count = int(parts[1])
+            cnt = int(parts[1])
         except ValueError:
             continue
-        if raw_count < 3:
+        if cnt >= min_count:
+            out.append((w, cnt))
+    return out
+
+
+def _weight(count, top):
+    """5..5000, повільне спадання: рідкі слова не «тонуть» нижче навчених."""
+    return 5 + int(4995 * (count / top) ** 0.35)
+
+
+def _parse_lemmas(text):
+    lemmas = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
             continue
-        if vesum_valid and word not in vesum_valid and raw_count < 25:
+        tok = re.split(r"[\s/]", line, maxsplit=1)[0].lower().translate(APOS_TABLE)
+        if UK_WORD_RE.match(tok) and not BAD_CHARS_RE.search(tok):
+            lemmas.add(tok)
+    return lemmas
+
+
+def _lemma_stems(lemmas):
+    """Основи лем (без 0-3 останніх літер) - дешева перевірка відмінкових форм."""
+    stems = set()
+    for lemma in lemmas:
+        if len(lemma) < 4:
             continue
-        weight = min(5000, max(5, int(raw_count ** 0.55) * 3))
-        if word in vesum_valid:
-            weight += 15
-        word_scores[word] = max(word_scores.get(word, 0), weight)
-        if len(word_scores) >= 45000:
+        for cut in range(4):
+            s = lemma[: len(lemma) - cut]
+            if len(s) >= 4:
+                stems.add(s)
+    return stems
+
+
+def _is_inflection(word, stems):
+    for cut in range(0, 4):
+        s = word[: len(word) - cut]
+        if len(s) >= 4 and s in stems:
+            return True
+    return False
+
+
+def build_uk_scores(progress_cb=None):
+    """Українська: частоти OpenSubtitles + перевірка за ВЕСУМ (леми й форми)."""
+    if progress_cb:
+        progress_cb("UA: завантаження частотного словника...")
+    text = _http_get_text(FREQ_URLS["uk"])
+    if not text:
+        return {}
+    freq = _parse_freq_lines(text, UK_WORD_RE, min_count=3)
+    if not freq:
+        return {}
+
+    if progress_cb:
+        progress_cb("UA: завантаження ВЕСУМ (перевірка слів)...")
+    lemma_text = _http_get_text([VESUM_URL])
+    lemmas = _parse_lemmas(lemma_text) if lemma_text else set()
+    stems = _lemma_stems(lemmas) if lemmas else set()
+
+    top = freq[0][1]
+    scores = {}
+    for w, cnt in freq:
+        if lemmas:
+            if w in lemmas:
+                bonus = 15
+            elif cnt >= 25:
+                bonus = 0
+            elif _is_inflection(w, stems):
+                bonus = 5
+            else:
+                continue
+        else:
+            # без ВЕСУМ суворіший поріг, щоб не пропустити сміття
+            if cnt < 10:
+                continue
+            bonus = 0
+        scores[w] = max(scores.get(w, 0), _weight(cnt, top) + bonus)
+        if len(scores) >= UK_MAX_WORDS:
             break
 
-    for w in vesum_valid:
-        if w not in word_scores and len(word_scores) < 60000:
-            word_scores[w] = 4
+    for lemma in lemmas:
+        if len(scores) >= UK_MAX_WORDS:
+            break
+        if lemma not in scores and valid_len(lemma):
+            scores[lemma] = 4
+    return scores
+
+
+def build_en_scores(progress_cb=None):
+    """Англійська: розмовна частота (субтитри) + письмова (Google 10k)."""
+    if progress_cb:
+        progress_cb("EN: завантаження частотного словника...")
+    text = _http_get_text(FREQ_URLS["en"])
+    if not text:
+        return {}
+    freq = _parse_freq_lines(text, EN_WORD_RE, min_count=20, extra_bad=EN_JUNK)
+    if not freq:
+        return {}
+
+    if progress_cb:
+        progress_cb("EN: завантаження списку популярних слів...")
+    g_text = _http_get_text(GOOGLE_EN_URLS)
+    google = []
+    if g_text:
+        for line in g_text.splitlines():
+            w = line.strip().lower()
+            if EN_WORD_RE.match(w) and valid_len(w) and w not in EN_JUNK:
+                google.append(w)
+    google_set = set(google)
+
+    top = freq[0][1]
+    scores = {}
+    for w, cnt in freq:
+        bonus = 150 if w in google_set else 0
+        scores[w] = max(scores.get(w, 0), _weight(cnt, top) + bonus)
+        if len(scores) >= EN_MAX_WORDS:
+            break
+    # слова зі списку Google, яких немає в субтитрах (формальна лексика)
+    for rank, w in enumerate(google):
+        if w not in scores:
+            scores[w] = 40 + max(0, 200 - rank // 50)
+    return scores
+
+
+def _write_dic(path, scores):
+    ordered = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
+    with open(path, "w", encoding="utf-8") as f:
+        for w, weight in ordered:
+            f.write(f"{w}\t{weight}\n")
+
+
+def _seed_context_db(db_path):
+    """Стартові фрази -> n-грами (MAX, тому повторне завантаження не
+    затирає й не роздуває те, що вже вивчено)."""
+    conn = sqlite3.connect(db_path)
+    try:
+        init_schema(conn)
+        word_rows = []
+        ngram_rows = {}
+        for phrases, tok_re in (
+            (STARTER_PHRASES, r"[а-яіїєґ'-]{1,35}"),
+            (STARTER_PHRASES_EN, r"[a-z'-]{1,35}"),
+        ):
+            for phrase in phrases:
+                tokens = [BOS] + re.findall(tok_re, phrase.lower())
+                for i in range(1, len(tokens)):
+                    w = tokens[i]
+                    if valid_len(w):
+                        word_rows.append((w, 300))
+                    for n in (1, 2, 3):
+                        if i - n < 0:
+                            break
+                        key = (" ".join(tokens[i - n:i]), w)
+                        ngram_rows[key] = ngram_rows.get(key, 0) + NG_STARTER
+        conn.executemany(
+            "INSERT INTO user_words (word, freq) VALUES (?, ?) "
+            "ON CONFLICT(word) DO UPDATE SET freq = MAX(freq, excluded.freq)",
+            word_rows,
+        )
+        conn.executemany(
+            "INSERT INTO ngrams (ctx, next, freq) VALUES (?, ?, ?) "
+            "ON CONFLICT(ctx, next) DO UPDATE SET freq = MAX(freq, excluded.freq)",
+            [(k[0], k[1], f) for k, f in ngram_rows.items()],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def download_and_build_best_dict(target_dir, progress_cb=None):
+    """Будує best_uk_custom.dic і best_en_custom.dic (слово<TAB>вага) та
+    стартову базу фраз. Повертає dict з шляхами й кількістю слів.
+    Якщо одне з джерел недоступне - решта все одно зберігається."""
+    os.makedirs(target_dir, exist_ok=True)
+    result = {"uk_path": "", "en_path": "", "uk_count": 0, "en_count": 0}
+
+    uk_scores = build_uk_scores(progress_cb)
+    if uk_scores:
+        result["uk_path"] = os.path.join(target_dir, "best_uk_custom.dic")
+        _write_dic(result["uk_path"], uk_scores)
+        result["uk_count"] = len(uk_scores)
+
+    en_scores = build_en_scores(progress_cb)
+    if en_scores:
+        result["en_path"] = os.path.join(target_dir, "best_en_custom.dic")
+        _write_dic(result["en_path"], en_scores)
+        result["en_count"] = len(en_scores)
+
+    if not uk_scores and not en_scores:
+        raise RuntimeError(
+            "не вдалося завантажити жоден словник (перевірте інтернет/доступ до GitHub)"
+        )
 
     if progress_cb:
         progress_cb("Формування бази контексту...")
-
-    conn = sqlite3.connect(db_path)
-    init_schema(conn)
-    c = conn.cursor()
-
-    word_rows = []
-    ngram_rows = {}
-    for phrase in STARTER_PHRASES:
-        tokens = [BOS] + re.findall(r"[а-яіїєґ'-]{2,35}", phrase.lower())
-        for i in range(1, len(tokens)):
-            w = tokens[i]
-            word_rows.append((w, 300))
-            for n in (1, 2, 3):
-                if i - n < 0:
-                    break
-                key = (" ".join(tokens[i - n:i]), w)
-                ngram_rows[key] = ngram_rows.get(key, 0) + NG_STARTER
-
-    c.executemany(
-        "INSERT INTO user_words (word, freq) VALUES (?, ?) "
-        "ON CONFLICT(word) DO UPDATE SET freq = MAX(freq, excluded.freq)",
-        word_rows,
-    )
-    c.executemany(
-        "INSERT INTO ngrams (ctx, next, freq) VALUES (?, ?, ?) "
-        "ON CONFLICT(ctx, next) DO UPDATE SET freq = MAX(freq, excluded.freq)",
-        [(k[0], k[1], f) for k, f in ngram_rows.items()],
-    )
-    conn.commit()
-    conn.close()
-
-    sorted_words = sorted(word_scores.items(), key=lambda x: (-x[1], x[0]))
-    with open(custom_dic_path, "w", encoding="utf-8") as f:
-        for w, weight in sorted_words:
-            f.write(f"{w}\t{weight}\n")
-
-    return custom_dic_path, len(word_scores)
+    _seed_context_db(os.path.join(target_dir, "hvk_context_memory.db"))
+    return result
 
 
 # ----------------------------------------------------------------------------
@@ -688,14 +897,24 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
 
         def worker():
             try:
-                dic_path, count = download_and_build_best_dict(
+                res = download_and_build_best_dict(
                     target_dir,
                     progress_cb=lambda m: msgs.put(lambda: status_var.set(m)),
                 )
 
                 def on_done():
-                    ua_var.set(dic_path)
-                    status_var.set(f"Готово! Завантажено {count} слів.")
+                    parts = []
+                    if res["uk_path"]:
+                        ua_var.set(res["uk_path"])
+                        parts.append(f"UA: {res['uk_count']}")
+                    else:
+                        parts.append("UA: не завантажено")
+                    if res["en_path"]:
+                        en_var.set(res["en_path"])
+                        parts.append(f"EN: {res['en_count']}")
+                    else:
+                        parts.append("EN: не завантажено")
+                    status_var.set("Готово! Слів - " + ", ".join(parts))
                     dl_btn.config(state="normal")
                     save_btn.config(state="normal")
 
@@ -747,7 +966,7 @@ def show_setup_dialog(current_settings, force_open=False, parent=None):
 
     dl_btn = _flat_button(
         btn_row,
-        "Завантажити найкращий UA словник + базу",
+        "Завантажити UA + EN словники та базу фраз",
         on_download_best,
     )
     dl_btn.pack(side="left", ipadx=4, ipady=6)
@@ -847,7 +1066,7 @@ class SwiftPredictor:
         for idx, raw_line in enumerate(lines):
             parts = raw_line.split("\t")
             orig = parts[0].split("/")[0].strip().translate(APOS_TABLE)
-            if len(orig) < 2 or orig.isdigit():
+            if not valid_len(orig.lower()) or orig.isdigit():
                 continue
             low = orig.lower()
             if not DIC_WORD_RE.match(low):
@@ -880,7 +1099,7 @@ class SwiftPredictor:
             c.execute("SELECT word, freq FROM user_words")
             for w, f in c.fetchall():
                 w = clean_token(w or "")
-                if len(w) >= 2:
+                if valid_len(w):
                     self._set_word(
                         detect_word_lang(w), w, f, keep_max=True, insort=False
                     )
@@ -992,7 +1211,7 @@ class SwiftPredictor:
     def learn(self, word, history):
         """Вчить слово і n-грами (контекст 1..3 слів). history - попередні токени."""
         w = clean_token(word)
-        if len(w) < 2 or len(w) > 35:
+        if not valid_len(w):
             return False
         lang = detect_word_lang(w)
         with self.lock:
